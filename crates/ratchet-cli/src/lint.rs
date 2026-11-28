@@ -326,7 +326,26 @@ fn object_keys(value: &serde_json::Value, key: &str, out: &mut BTreeSet<String>)
 
 impl RepoFacts for DiskFacts {
     fn path_exists(&self, root: &Path, rel: &str) -> bool {
-        under_root(root, rel).is_some_and(|p| p.symlink_metadata().is_ok())
+        let Some(p) = under_root(root, rel) else { return false };
+        if p.symlink_metadata().is_err() {
+            return false;
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            // Case-insensitive filesystems (APFS/NTFS) report `scripts/Build.sh`
+            // as existing when only `scripts/build.sh` is on disk; verify exact
+            // case per component so W103/W105 catch Linux-breaking typos on macOS.
+            let mut cur = root.to_path_buf();
+            for comp in Path::new(rel).components() {
+                let std::path::Component::Normal(seg) = comp else { continue };
+                let Ok(entries) = std::fs::read_dir(&cur) else { return false };
+                if !entries.flatten().any(|e| e.file_name() == seg) {
+                    return false;
+                }
+                cur.push(seg);
+            }
+        }
+        true
     }
 
     fn package_scripts(&self, root: &Path) -> Option<BTreeSet<String>> {

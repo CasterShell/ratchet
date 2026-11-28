@@ -909,11 +909,18 @@ fn corrupt_state_and_odd_payloads_never_fail() {
 // ---------------------------------------------------------------------------
 
 fn entry_binary() -> PathBuf {
-    // target/<profile>/deps/hooks-<hash> -> target/<profile>/examples/hook_entry
     let exe = std::env::current_exe().unwrap();
-    let path = exe.parent().unwrap().parent().unwrap().join("examples").join("hook_entry");
-    assert!(path.is_file(), "example binary missing at {}", path.display());
-    path
+    let name = if cfg!(windows) { "hook_entry.exe" } else { "hook_entry" };
+    // Walk upward from current_exe() so both classic Cargo layout
+    // (`target/<profile>/deps/hooks-<hash>`) and Cargo 1.94+ build-dir layout
+    // (`target/<profile>/build/<pkg>/<hash>/deps/hooks-<hash>`) find `examples/hook_entry`.
+    for anc in exe.ancestors().skip(1) {
+        let cand = anc.join("examples").join(name);
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    panic!("example binary `{name}` not found above {}", exe.display());
 }
 
 struct Ran {
