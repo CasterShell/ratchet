@@ -1,0 +1,16 @@
+[package]
+name = "ratchet-hook"
+description = "Ratchet Claude Code hook entry points with the exit discipline."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ratchet-core = { workspace = true }
+ratchet-shell = { workspace = true }
+ratchet-syntax = { workspace = true }
+ratchet-io = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }

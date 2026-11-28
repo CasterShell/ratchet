@@ -1,0 +1,2609 @@
+//! Hook handlers driven with JSON payloads against temporary git repos,
+//! plus fault injection on a real process (exit code, stdout, stderr).
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Once;
+use std::time::{Duration, Instant};
+
+use ratchet_core::types::{
+    EventKind, HookEventName, HookOutput, DENY_MAX_BYTES, STOP_MAX_BYTES,
+};
+use ratchet_io::{paths, state};
+use serde_json::{json, Value};
+
+static NEXT: AtomicU32 = AtomicU32::new(0);
+static INIT: Once = Once::new();
+
+fn scratch(name: &str) -> PathBuf {
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("ratchet-hook-{}-{n}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.canonicalize().unwrap()
+}
+
+/// One state root for every in-process test; each repo has its own id
+/// below it.
+fn state_root() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ratchet-hook-{}-state", std::process::id()));
+    INIT.call_once(|| {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("RATCHET_STATE_DIR", &dir);
+        // Debug build, parallel tests: stretch the internal deadlines.
+        std::env::set_var("RATCHET_DEADLINE_SCALE", "20");
+    });
+    dir
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?} failed");
+}
+
+fn write(dir: &Path, rel: &str, content: &str) {
+    let path = dir.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, content).unwrap();
+}
+
+struct Levels {
+    npm: &'static str,
+    yarn: &'static str,
+    mock: &'static str,
+    fresh: &'static str,
+}
+
+const ENFORCE: Levels = Levels { npm: "enforce", yarn: "warn", mock: "enforce", fresh: "enforce" };
+
+fn checks(l: &Levels) -> String {
+    format!(
+        r#"ratchet: 1
+checks:
+  - id: pnpm-only
+    kind: action
+    from: {{ source: AGENTS.md, quote: "Always use pnpm, never npm." }}
+    level: {npm}
+    match: {{ program: [npm] }}
+    message: "This repo uses pnpm; {{{{program}}}} writes a second lockfile."
+    suggest: {{ npm: "pnpm {{{{args}}}}" }}
+    tests:
+      match: ["npm i zod"]
+      no_match: ["pnpm i zod"]
+
+  - id: no-yarn
+    kind: action
+    from: {{ source: AGENTS.md, quote: "Do not use yarn." }}
+    level: {yarn}
+    match: {{ program: [yarn] }}
+    message: "This repo uses pnpm, not yarn."
+    tests:
+      match: ["yarn add zod"]
+      no_match: ["pnpm add zod"]
+
+  - id: no-npx
+    kind: action
+    from: {{ source: AGENTS.md, quote: "Avoid npx." }}
+    level: shadow
+    match: {{ program: [npx] }}
+    message: "Use pnpm dlx."
+
+  - id: no-env-writes
+    kind: action
+    from: {{ source: AGENTS.md, quote: "Never edit .env files." }}
+    level: enforce
+    match: {{ write: ["**/.env*", ".env*"] }}
+    message: "{{{{file}}}} holds secrets and is edited by hand only."
+    tests:
+      match: [".env", "services/api/.env.local"]
+      no_match: ["src/env.ts"]
+
+  - id: no-module-mocking
+    kind: artifact
+    from: {{ source: AGENTS.md, quote: "Don't use vi.mock or jest.mock." }}
+    level: {mock}
+    scope: {{ paths: ["src/**/*.test.ts"] }}
+    check: {{ line: {{ pattern: "\\b(vi|jest)\\.mock\\(" }} }}
+    message: "{{{{file}}}}:{{{{line}}}} uses a module mock. Pass a fake through the constructor instead."
+    tests: {{ invalid: ["vi.mock('./db')"], valid: ["const db = new FakeDb()"] }}
+
+  - id: tests-fresh
+    kind: freshness
+    from: {{ source: AGENTS.md, quote: "After your last change, `pnpm test` must pass." }}
+    level: {fresh}
+    when: {{ changed: ["src/**/*.ts"] }}
+    require: {{ commands: ["pnpm test"], accept_scoped: false }}
+    message: "src/ changed after the last passing `pnpm test` ({{{{stale_files}}}}). Run `pnpm test`, fix failures, then finish."
+    tests:
+      - {{ trace: [{{ edit: src/a.ts }}, {{ run: "pnpm test", exit: 0 }}, {{ stop: {{}} }}], expect: pass }}
+      - {{ trace: [{{ run: "pnpm test", exit: 0 }}, {{ edit: src/a.ts }}, {{ stop: {{}} }}], expect: fail }}
+"#,
+        npm = l.npm,
+        yarn = l.yarn,
+        mock = l.mock,
+        fresh = l.fresh,
+    )
+}
+
+const AGENTS: &str = "# Rules\n\nAlways use pnpm, never npm.\nDo not use yarn.\nAvoid npx.\nNever edit .env files.\nDon't use vi.mock or jest.mock.\nAfter your last change, `pnpm test` must pass.\n";
+
+/// A committed repo with the rules and one source file.
+fn repo(name: &str, levels: &Levels) -> PathBuf {
+    state_root();
+    let dir = scratch(name);
+    git(&dir, &["init", "-q", "-b", "main"]);
+    write(&dir, ".ratchet/checks.yaml", &checks(levels));
+    write(&dir, "AGENTS.md", AGENTS);
+    write(&dir, "src/a.ts", "export const a = 1;\n");
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "base"]);
+    dir
+}
+
+fn common(dir: &Path, session: &str, event: &str) -> Value {
+    json!({
+        "session_id": session,
+        "transcript_path": "/nowhere/transcript.jsonl",
+        "cwd": dir.to_str().unwrap(),
+        "permission_mode": "default",
+        "hook_event_name": event,
+    })
+}
+
+fn with(mut base: Value, extra: Value) -> Vec<u8> {
+    for (k, v) in extra.as_object().unwrap() {
+        base[k] = v.clone();
+    }
+    serde_json::to_vec(&base).unwrap()
+}
+
+fn start(dir: &Path, session: &str) -> HookOutput {
+    let payload = with(common(dir, session, "SessionStart"), json!({ "source": "startup" }));
+    ratchet_hook::handle(HookEventName::SessionStart, &payload, None)
+}
+
+fn bash_payload(dir: &Path, session: &str, command: &str) -> Vec<u8> {
+    // Every tool call has its own id, as in the harness.
+    let id = format!("toolu_{}", NEXT.fetch_add(1, Ordering::SeqCst));
+    with(
+        common(dir, session, "PreToolUse"),
+        json!({ "tool_name": "Bash", "tool_input": { "command": command }, "tool_use_id": id }),
+    )
+}
+
+fn bash(dir: &Path, session: &str, command: &str) -> HookOutput {
+    ratchet_hook::handle(HookEventName::PreToolUse, &bash_payload(dir, session, command), None)
+}
+
+/// A Bash call as one handler of the hooks block sees it: `--pattern` from
+/// its `if` filter, `--async` when it serves shadow rules only.
+fn bash_as(dir: &Path, session: &str, command: &str, pattern: Option<&str>, quiet: bool) -> HookOutput {
+    let options = ratchet_hook::Options { stamp: None, pattern: pattern.map(str::to_owned), quiet, ..Default::default() };
+    ratchet_hook::handle_with(HookEventName::PreToolUse, &bash_payload(dir, session, command), &options)
+}
+
+/// Replaces checks.yaml by a directory: reading it is an internal error.
+fn make_checks_unreadable(dir: &Path) -> String {
+    let path = dir.join(".ratchet/checks.yaml");
+    let good = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    good
+}
+
+fn restore_checks(dir: &Path, good: &str) {
+    let path = dir.join(".ratchet/checks.yaml");
+    let _ = std::fs::remove_dir(&path);
+    std::fs::write(&path, good).unwrap();
+}
+
+fn edit(dir: &Path, session: &str, file_path: &str) -> HookOutput {
+    let payload = with(
+        common(dir, session, "PreToolUse"),
+        json!({ "tool_name": "Edit", "tool_input": { "file_path": file_path, "old_string": "a", "new_string": "b" } }),
+    );
+    ratchet_hook::handle(HookEventName::PreToolUse, &payload, None)
+}
+
+/// A PostToolUse (exit 0) for a Bash call that printed `stdout` / `stderr`.
+fn ran_with(dir: &Path, session: &str, command: &str, stdout: &str, stderr: &str) -> HookOutput {
+    let payload = with(
+        common(dir, session, "PostToolUse"),
+        json!({ "tool_name": "Bash", "tool_input": { "command": command },
+                "tool_response": { "stdout": stdout, "stderr": stderr, "interrupted": false, "isImage": false } }),
+    );
+    ratchet_hook::handle(HookEventName::PostToolUse, &payload, None)
+}
+
+fn ran(dir: &Path, session: &str, command: &str, ok: bool) -> HookOutput {
+    if ok {
+        ran_with(dir, session, command, "ok", "")
+    } else {
+        let payload = with(
+            common(dir, session, "PostToolUseFailure"),
+            json!({ "tool_name": "Bash", "tool_input": { "command": command }, "error": "Exit code 1\nFAIL", "is_interrupt": false }),
+        );
+        ratchet_hook::handle(HookEventName::PostToolUseFailure, &payload, None)
+    }
+}
+
+fn stop_with(dir: &Path, session: &str, active: bool, last: &str) -> HookOutput {
+    let payload = with(
+        common(dir, session, "Stop"),
+        json!({ "stop_hook_active": active, "last_assistant_message": last }),
+    );
+    ratchet_hook::handle(HookEventName::Stop, &payload, None)
+}
+
+fn stop(dir: &Path, session: &str) -> HookOutput {
+    stop_with(dir, session, false, "Done.")
+}
+
+fn state_of(dir: &Path) -> PathBuf {
+    paths::state_dir(dir)
+}
+
+fn system_message(out: &HookOutput) -> String {
+    assert_eq!(out.exit_code, 0);
+    assert!(out.stderr.is_empty());
+    let v: Value = serde_json::from_str(&out.stdout).expect("systemMessage JSON");
+    v["systemMessage"].as_str().expect("systemMessage").to_owned()
+}
+
+fn deny_reason(out: &HookOutput) -> String {
+    assert_eq!(out.exit_code, 0, "a deny is JSON on exit 0");
+    assert!(out.stderr.is_empty());
+    let v: Value = serde_json::from_str(&out.stdout).expect("deny JSON");
+    let h = &v["hookSpecificOutput"];
+    assert_eq!(h["hookEventName"], "PreToolUse");
+    assert_eq!(h["permissionDecision"], "deny");
+    h["permissionDecisionReason"].as_str().unwrap().to_owned()
+}
+
+fn block_message(out: &HookOutput) -> &str {
+    assert_eq!(out.exit_code, 2, "a Stop block is exit 2: {out:?}");
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.len() <= STOP_MAX_BYTES);
+    &out.stderr
+}
+
+// ---------------------------------------------------------------------------
+// SessionStart
+// ---------------------------------------------------------------------------
+
+#[test]
+fn session_start_records_the_base_once() {
+    let dir = repo("start", &ENFORCE);
+    assert_eq!(start(&dir, "s1"), HookOutput::silent());
+    let first = state::load_session(&state_of(&dir), "s1").unwrap().record.unwrap();
+    assert_eq!(first.base.len(), 40);
+    assert!(!first.late);
+
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    git(&dir, &["commit", "-qam", "later"]);
+    assert_eq!(start(&dir, "s1"), HookOutput::silent());
+    let text = std::fs::read_to_string(state_of(&dir).join("sessions/s1.jsonl")).unwrap();
+    assert_eq!(text.lines().count(), 1, "resume does not move the base");
+    assert!(text.len() <= 1024);
+}
+
+// ---------------------------------------------------------------------------
+// PreToolUse
+// ---------------------------------------------------------------------------
+
+#[test]
+fn enforce_action_rule_denies_with_the_contract_message() {
+    let dir = repo("deny", &ENFORCE);
+    let reason = deny_reason(&bash(&dir, "s1", "npm install lodash"));
+    assert!(reason.len() <= DENY_MAX_BYTES);
+    assert!(reason.starts_with("ratchet: blocked `npm install lodash`"), "{reason}");
+    assert!(reason.contains("pnpm-only"));
+    assert!(reason.contains("AGENTS.md:3 \"Always use pnpm, never npm.\""), "{reason}");
+    assert!(reason.contains("pnpm install lodash"), "{reason}");
+    assert!(reason.contains("ratchet wrong pnpm-only"));
+
+    for command in ["cd src && npm i", "FOO=1 /usr/bin/npm ci", "sh -c 'npm run build'", "true; npm i || true"] {
+        deny_reason(&bash(&dir, "s1", command));
+    }
+    let events = state::read_events(&state_of(&dir)).unwrap();
+    assert_eq!(events.len(), 5);
+    assert!(events.iter().all(|e| e.kind == EventKind::Violation && e.rule_id.as_deref() == Some("pnpm-only")));
+    assert_eq!(events[0].surface, "PreToolUse");
+}
+
+#[test]
+fn a_pass_prints_nothing_and_writes_nothing() {
+    let dir = repo("pass", &ENFORCE);
+    for command in ["pnpm install", "echo npm is not used", "git commit -m 'npm'", ""] {
+        assert_eq!(bash(&dir, "s1", command), HookOutput::silent(), "{command}");
+    }
+    // Unknown tools and shapes are allowed.
+    let odd = with(common(&dir, "s1", "PreToolUse"), json!({ "tool_name": "Bash", "tool_input": { "cmd": 3 } }));
+    assert_eq!(ratchet_hook::handle(HookEventName::PreToolUse, &odd, None), HookOutput::silent());
+    let other = with(common(&dir, "s1", "PreToolUse"), json!({ "tool_name": "WebFetch", "tool_input": { "url": "x" } }));
+    assert_eq!(ratchet_hook::handle(HookEventName::PreToolUse, &other, None), HookOutput::silent());
+    assert!(!state_of(&dir).exists(), "a pass must not create state");
+}
+
+#[test]
+fn warn_speaks_once_per_session_and_shadow_never() {
+    let dir = repo("warn", &ENFORCE);
+    let line = system_message(&bash(&dir, "s1", "yarn add zod"));
+    assert!(line.starts_with("ratchet: [no-yarn]") && line.ends_with("Not blocking."), "{line}");
+    assert_eq!(bash(&dir, "s1", "yarn add zod"), HookOutput::silent());
+    // Another session is told again.
+    assert!(!bash(&dir, "s2", "yarn add zod").stdout.is_empty());
+
+    assert_eq!(bash(&dir, "s1", "npx tsc"), HookOutput::silent());
+    let events = state::read_events(&state_of(&dir)).unwrap();
+    let kinds: Vec<EventKind> = events.iter().map(|e| e.kind).collect();
+    assert_eq!(kinds, vec![EventKind::Warn, EventKind::Warn, EventKind::Warn, EventKind::ShadowHit]);
+}
+
+#[test]
+fn path_writes_are_matched_repo_relative() {
+    let dir = repo("write", &ENFORCE);
+    let abs = dir.join("services/api/.env.local");
+    let reason = deny_reason(&edit(&dir, "s1", abs.to_str().unwrap()));
+    assert!(reason.contains("no-env-writes"), "{reason}");
+    deny_reason(&edit(&dir, "s1", ".env"));
+    assert_eq!(edit(&dir, "s1", "src/env.ts"), HookOutput::silent());
+    assert_eq!(edit(&dir, "s1", "/etc/.env"), HookOutput::silent(), "outside the repo");
+}
+
+#[test]
+fn ratchet_wrong_override_silences_a_rule_on_this_machine() {
+    let dir = repo("wrong", &ENFORCE);
+    deny_reason(&bash(&dir, "s1", "npm i"));
+    let mut overrides = state::load_overrides(&state_of(&dir));
+    overrides.wrong.insert("pnpm-only".into());
+    state::save_overrides(&state_of(&dir), &overrides).unwrap();
+    assert_eq!(bash(&dir, "s1", "npm i"), HookOutput::silent());
+    let last = state::read_events(&state_of(&dir)).unwrap().pop().unwrap();
+    assert_eq!(last.kind, EventKind::ShadowHit);
+}
+
+// ---------------------------------------------------------------------------
+// Evidence and Stop
+// ---------------------------------------------------------------------------
+
+#[test]
+fn freshness_blocks_once_per_digest_and_clears_with_evidence() {
+    let dir = repo("fresh", &ENFORCE);
+    start(&dir, "s1");
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent(), "nothing changed");
+
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    let first = stop(&dir, "s1");
+    let message = block_message(&first);
+    assert!(message.starts_with("ratchet: 1 issue to fix before you finish"), "{message}");
+    assert!(message.contains("[tests-fresh]") && message.contains("src/a.ts"), "{message}");
+    assert!(message.contains("AGENTS.md:8"), "{message}");
+    assert!(message.contains("ratchet wrong <id>"), "{message}");
+
+    // The harness continues the turn: never block again in it.
+    let again = stop_with(&dir, "s1", true, "Done.");
+    assert!(system_message(&again).contains("still open"));
+    // A later turn with the same digest: one user line, no block.
+    let later = stop(&dir, "s1");
+    assert!(system_message(&later).contains("tests-fresh"));
+
+    // Runs that prove nothing.
+    assert_eq!(ran(&dir, "s1", "pnpm test", false), HookOutput::silent());
+    assert_eq!(ran(&dir, "s1", "pnpm test || true", true), HookOutput::silent());
+    assert_eq!(ran(&dir, "s1", "pnpm test | tee out.log", true), HookOutput::silent());
+    assert_eq!(ran(&dir, "s1", "pnpm lint", true), HookOutput::silent());
+    let session = state::load_session(&state_of(&dir), "s1").unwrap();
+    assert_eq!(session.evidence.len(), 3, "only test commands are recorded");
+    assert!(session.evidence.iter().all(|e| !e.proves(false)));
+    assert!(!system_message(&stop(&dir, "s1")).is_empty(), "still stale");
+
+    // A passing run on the current content clears it.
+    assert_eq!(ran(&dir, "s1", "cd . && pnpm test", true), HookOutput::silent());
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+
+    // Committing the tested content keeps the evidence valid.
+    git(&dir, &["commit", "-qam", "tested"]);
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+
+    // A new edit is a new digest: one more block.
+    write(&dir, "src/a.ts", "export const a = 3;\n");
+    block_message(&stop(&dir, "s1"));
+    let stops = state::load_session(&state_of(&dir), "s1").unwrap().stops;
+    assert_eq!(stops.iter().filter(|s| s.blocked).count(), 2);
+}
+
+#[test]
+fn a_question_at_the_end_does_not_block_on_freshness() {
+    let dir = repo("question", &ENFORCE);
+    start(&dir, "s1");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    let out = stop_with(&dir, "s1", false, "I changed the constant. Should I also update the docs?");
+    let line = system_message(&out);
+    assert_eq!(line, "ratchet: tests-fresh not verified (the agent asked a question). It is checked again at the next finish.");
+    // Checked again at the next finish, with the same digest.
+    block_message(&stop(&dir, "s1"));
+}
+
+#[test]
+fn line_rule_blocks_on_changed_lines_only() {
+    let dir = repo("line", &ENFORCE);
+    write(&dir, "src/old.test.ts", "vi.mock('./legacy');\nconst x = 1;\n");
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "legacy mock"]);
+    start(&dir, "s1");
+
+    // Touching another line of a file with an old violation is fine.
+    write(&dir, "src/old.test.ts", "vi.mock('./legacy');\nconst x = 2;\n");
+    ran(&dir, "s1", "pnpm test", true);
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+
+    // A new untracked test file with a mock is the agent's.
+    write(&dir, "src/new.test.ts", "import { vi } from 'vitest';\n\njest.mock('./db');\n");
+    ran(&dir, "s1", "pnpm test", true);
+    let out = stop(&dir, "s1");
+    let message = block_message(&out);
+    assert!(message.contains("[no-module-mocking] src/new.test.ts:3 uses a module mock."), "{message}");
+    assert!(message.contains("AGENTS.md:7"), "{message}");
+    let events = state::read_events(&state_of(&dir)).unwrap();
+    let hit = events.iter().find(|e| e.kind == EventKind::Violation).unwrap();
+    assert_eq!((hit.surface.as_str(), hit.detail.as_str()), ("Stop", "src/new.test.ts:3"));
+
+    // Fixed: silent.
+    write(&dir, "src/new.test.ts", "const db = new FakeDb();\n");
+    ran(&dir, "s1", "pnpm test", true);
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+}
+
+#[test]
+fn warn_and_shadow_levels_never_block_at_stop() {
+    let levels = Levels { npm: "enforce", yarn: "warn", mock: "warn", fresh: "shadow" };
+    let dir = repo("levels", &levels);
+    start(&dir, "s1");
+    write(&dir, "src/b.test.ts", "vi.mock('./db');\n");
+    let line = system_message(&stop(&dir, "s1"));
+    assert!(line.starts_with("ratchet: [no-module-mocking] src/b.test.ts:1 uses a module mock"), "{line}");
+    assert!(line.ends_with("Not blocking."), "{line}");
+    assert_eq!(line.lines().count(), 1, "the shadow freshness rule says nothing");
+    // Once per session per rule.
+    write(&dir, "src/c.test.ts", "jest.mock('./db');\n");
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+    let events = state::read_events(&state_of(&dir)).unwrap();
+    assert!(events.iter().any(|e| e.kind == EventKind::ShadowHit && e.rule_id.as_deref() == Some("tests-fresh")));
+    assert!(events.iter().all(|e| e.kind != EventKind::Violation));
+}
+
+#[test]
+fn work_older_than_the_session_is_not_blamed_on_the_agent() {
+    let dir = repo("presession", &ENFORCE);
+    // Dirty before any hook ran; no SessionStart (hooks installed mid-session).
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    write(&dir, "src/z.test.ts", "vi.mock('./db');\n");
+    // Pre-session means older than the session start by more than a second.
+    std::thread::sleep(Duration::from_millis(2100));
+    let out = stop(&dir, "s1");
+    assert_eq!(out.exit_code, 0, "pre-session work never blocks: {out:?}");
+    let record = state::load_session(&state_of(&dir), "s1").unwrap().record.unwrap();
+    assert!(record.late);
+}
+
+#[test]
+fn a_rebased_session_is_re_baselined() {
+    let dir = repo("rebase", &ENFORCE);
+    start(&dir, "s1");
+    // The base commit disappears from HEAD's history.
+    git(&dir, &["commit", "-q", "--amend", "-m", "rewritten"]);
+    let out = stop(&dir, "s1");
+    let line = system_message(&out);
+    assert!(line.contains("deferred to pre-push and CI"), "{line}");
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent(), "said once");
+    write(&dir, "src/a.ts", "export const a = 5;\n");
+    block_message(&stop(&dir, "s1"));
+}
+
+// ---------------------------------------------------------------------------
+// Fault injection in process
+// ---------------------------------------------------------------------------
+
+#[test]
+fn internal_failures_are_silent_recorded_and_trip_the_breaker() {
+    let dir = repo("breaker", &ENFORCE);
+    deny_reason(&bash(&dir, "s1", "npm i"));
+
+    let good = make_checks_unreadable(&dir);
+    assert_eq!(bash(&dir, "s1", "npm i"), HookOutput::silent());
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+    let fails: Vec<_> = state::read_events(&state_of(&dir))
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == EventKind::FailOpen)
+        .collect();
+    assert_eq!(fails.len(), 2);
+    assert!(!state::breaker_tripped(&state_of(&dir), "s1"));
+
+    // Rules are back: the next sync invocation carries the label, once.
+    restore_checks(&dir, &good);
+    let label = system_message(&bash(&dir, "s1", "pnpm i"));
+    assert_eq!(label, "ratchet: 2 checks not evaluated; CI will run them. Run ratchet doctor.");
+    assert_eq!(bash(&dir, "s1", "pnpm i"), HookOutput::silent());
+
+    // A third failure trips the breaker for the rest of the session.
+    make_checks_unreadable(&dir);
+    assert_eq!(bash(&dir, "s1", "npm i"), HookOutput::silent());
+    assert!(state::breaker_tripped(&state_of(&dir), "s1"));
+    restore_checks(&dir, &good);
+    assert_eq!(bash(&dir, "s1", "npm i"), HookOutput::silent(), "tripped: one stat, then out");
+    // The next session is the trial.
+    deny_reason(&bash(&dir, "s2", "npm i"));
+
+    // The disabled marker switches everything off until `ratchet on`.
+    let mut overrides = state::load_overrides(&state_of(&dir));
+    overrides.disabled = true;
+    state::save_overrides(&state_of(&dir), &overrides).unwrap();
+    assert_eq!(bash(&dir, "s3", "npm i"), HookOutput::silent());
+    overrides.disabled = false;
+    state::save_overrides(&state_of(&dir), &overrides).unwrap();
+    deny_reason(&bash(&dir, "s3", "npm i"));
+}
+
+/// Review finding: an invalid checks.yaml counted as an internal error,
+/// tripped the breaker, and after three sessions left Ratchet disabled even
+/// once the file was fixed; nothing was shown in session.
+#[test]
+fn invalid_checks_yaml_is_a_labelled_config_state_not_a_breaker_trip() {
+    let dir = repo("config", &ENFORCE);
+    let good = std::fs::read_to_string(dir.join(".ratchet/checks.yaml")).unwrap();
+    write(&dir, ".ratchet/checks.yaml", &format!("{good}  - id: [\n"));
+    for session in ["d1", "d2", "d3"] {
+        let first = system_message(&bash(&dir, session, "npm i"));
+        assert!(first.starts_with("ratchet: checks.yaml is invalid; no checks are running (invalid YAML"), "{first}");
+        for _ in 0..3 {
+            assert_eq!(bash(&dir, session, "npm i"), HookOutput::silent());
+        }
+        assert_eq!(stop(&dir, session), HookOutput::silent());
+        assert!(!state::breaker_tripped(&state_of(&dir), session));
+    }
+    let overrides = state::load_overrides(&state_of(&dir));
+    assert_eq!((overrides.disabled, overrides.tripped_sessions), (false, 0));
+    let events = state::read_events(&state_of(&dir)).unwrap();
+    assert_eq!(events.len(), 3, "one event per session: {events:?}");
+    assert!(events.iter().all(|e| e.kind == EventKind::Deferral && e.detail.starts_with("rules: ")));
+    // SessionStart is where a new session usually hears about it.
+    assert!(system_message(&start(&dir, "d4")).contains("checks.yaml is invalid"));
+
+    // Fixed: enforcement is back at once, with no `ratchet on`.
+    write(&dir, ".ratchet/checks.yaml", &good);
+    deny_reason(&bash(&dir, "d5", "npm i"));
+
+    // One bad check (a teammate's typo) is skipped; the others keep working.
+    let typo = good.replace("    match: { program: [yarn] }\n", "    match: { program: [yarn] }\n    bogus_key: 1\n");
+    assert_ne!(typo, good);
+    write(&dir, ".ratchet/checks.yaml", &typo);
+    deny_reason(&bash(&dir, "d6", "npm i"));
+    let line = system_message(&bash(&dir, "d6", "yarn add zod"));
+    assert_eq!(
+        line,
+        "ratchet: 1 check is invalid and not evaluated (no-yarn: unknown key `bogus_key` in `check` (allowed: id, kind, from, level, max_level, message, fix, reason, tests, match, suggest, scope)). Run ratchet doctor."
+    );
+    assert_eq!(bash(&dir, "d6", "yarn add zod"), HookOutput::silent(), "said once per session");
+    assert!(!state::breaker_tripped(&state_of(&dir), "d6"));
+}
+
+/// Review finding: the block key was the digest of the whole worktree, so
+/// any unrelated edit made the same stale finding block again.
+#[test]
+fn an_out_of_scope_change_after_a_block_does_not_block_again() {
+    let dir = repo("scope-key", &ENFORCE);
+    start(&dir, "s1");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    block_message(&stop(&dir, "s1"));
+    assert!(system_message(&stop_with(&dir, "s1", true, "Done.")).contains("still open"));
+
+    // The user says "skip the tests"; the agent edits other files.
+    write(&dir, "README.md", "notes\n");
+    let out = stop(&dir, "s1");
+    assert!(system_message(&out).contains("still open (tests-fresh)"), "{out:?}");
+    write(&dir, "notes.txt", "untracked\n");
+    assert_eq!(stop(&dir, "s1").exit_code, 0);
+    git(&dir, &["add", "README.md"]);
+    assert_eq!(stop(&dir, "s1").exit_code, 0);
+
+    // An in-scope edit is new work: one more block.
+    write(&dir, "src/a.ts", "export const a = 3;\n");
+    block_message(&stop(&dir, "s1"));
+    write(&dir, "docs.md", "more\n");
+    assert_eq!(stop(&dir, "s1").exit_code, 0);
+
+    // A different rule firing is new as well, and blocks once.
+    ran(&dir, "s1", "pnpm test", true);
+    write(&dir, "src/b.test.ts", "vi.mock('./db');\n");
+    ran(&dir, "s1", "pnpm test", true);
+    let message = block_message(&stop(&dir, "s1")).to_owned();
+    assert!(message.contains("[no-module-mocking]"), "{message}");
+    write(&dir, "more.md", "x\n");
+    assert_eq!(stop(&dir, "s1").exit_code, 0);
+}
+
+/// Review finding: `pnpm test 2>&1 | tail -5` blocked with "files changed
+/// after the last passing run" right after the agent had run the tests.
+#[test]
+fn a_masked_test_run_is_named_in_the_block_and_quiet_forms_are_accepted() {
+    let dir = repo("masked", &ENFORCE);
+    start(&dir, "s1");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    ran(&dir, "s1", "pnpm test 2>&1 | tail -5", true);
+    let message = block_message(&stop(&dir, "s1")).to_owned();
+    assert!(
+        message.contains("the last `pnpm test` run was piped into another command, so its exit status was not seen, and the output that came through did not show a complete passing summary."),
+        "{message}"
+    );
+    assert!(message.contains("Fix: run `pnpm test` on its own"), "{message}");
+
+    // Forms that keep the exit status are evidence.
+    for (n, command) in [
+        "set -o pipefail; pnpm test 2>&1 | tail -20",
+        "set -o pipefail && pnpm test | tail -5",
+        "pnpm test || exit 1",
+        "pnpm test > out.log 2>&1",
+        "pnpm test --bail 1",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let session = format!("ok{n}");
+        start(&dir, &session);
+        // The edit must be this session's own work (after its start).
+        std::thread::sleep(Duration::from_millis(60));
+        write(&dir, "src/a.ts", &format!("export const a = 1{n};\n"));
+        block_message(&stop(&dir, &session));
+        ran(&dir, &session, command, true);
+        assert_eq!(stop(&dir, &session), HookOutput::silent(), "{command}");
+    }
+    // Forms that may not have run the tests at all are not.
+    for (n, command) in ["true || pnpm test", "if false; then pnpm test; fi", "pnpm test --help", "xargs pnpm test < files", "pnpm test || true"]
+        .iter()
+        .enumerate()
+    {
+        let session = format!("no{n}");
+        start(&dir, &session);
+        std::thread::sleep(Duration::from_millis(60));
+        write(&dir, "src/a.ts", &format!("export const a = 2{n};\n"));
+        ran(&dir, &session, command, true);
+        block_message(&stop(&dir, &session));
+    }
+}
+
+const NODE_PASS: &str = "\n> svc@1.0.0 test /repo\n> node --test\n\n\u{1b}[32m✔ adds\u{1b}[39m\nℹ tests 9\nℹ suites 0\nℹ pass 9\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 71.3\n";
+const NODE_FAIL: &str = "✖ subtracts\nℹ tests 9\nℹ suites 0\nℹ pass 8\nℹ fail 1\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 71.3\n";
+
+/// Live finding: every session was blocked at the finish after
+/// `pnpm test 2>&1 | tail -15` had printed a passing summary.
+#[test]
+fn a_piped_test_run_is_decided_by_tool_response_output() {
+    let dir = repo("piped-output", &ENFORCE);
+    let mut n = 0;
+    let mut finish = |command: &str, stdout: &str, stderr: &str| {
+        n += 1;
+        let session = format!("p{n}");
+        start(&dir, &session);
+        std::thread::sleep(Duration::from_millis(60));
+        write(&dir, "src/a.ts", &format!("export const a = 3{n};\n"));
+        assert_eq!(ran_with(&dir, &session, command, stdout, stderr), HookOutput::silent());
+        let session_state = ratchet_io::state::load_session(&state_of(&dir), &session).unwrap();
+        (stop(&dir, &session), session_state.evidence.last().cloned().unwrap())
+    };
+
+    // A passing summary came through the pipe: no block, and the record
+    // says the result was inferred from output.
+    let (out, evidence) = finish("pnpm test 2>&1 | tail -15", NODE_PASS, "");
+    assert_eq!(out, HookOutput::silent());
+    assert!(evidence.success && evidence.masked && evidence.piped && evidence.inferred_from_output, "{evidence:?}");
+    let (out, _) = finish("pnpm test 2>&1 | grep -E \"pass|fail\"", "ℹ pass 9\nℹ fail 0\n", "");
+    assert_eq!(out, HookOutput::silent());
+    let (out, _) = finish("pnpm test || true", NODE_PASS, "");
+    assert_eq!(out, HookOutput::silent());
+
+    // A failing summary: a failed run.
+    let (out, evidence) = finish("pnpm test 2>&1 | tail -15", NODE_FAIL, "");
+    assert!(block_message(&out).contains("tests-fresh"));
+    assert!(!evidence.success && !evidence.inferred_from_output, "{evidence:?}");
+    // stdout was cut to the pass count, stderr has the package manager's report.
+    let (out, _) = finish("pnpm test | tail -15", NODE_PASS, " ELIFECYCLE  Test failed. See above for more details.\n");
+    block_message(&out);
+
+    // Only the pass count: not proven, and the block says what to do.
+    let (out, evidence) = finish("pnpm test | grep pass", "ℹ pass 9\n", "");
+    let message = block_message(&out).to_owned();
+    assert!(message.contains("did not show a complete passing summary"), "{message}");
+    assert!(message.contains("run `pnpm test` on its own, or keep the whole summary line"), "{message}");
+    assert!(evidence.success && evidence.masked && !evidence.inferred_from_output, "{evidence:?}");
+
+    // A run whose exit status was seen is not second-guessed.
+    let (out, evidence) = finish("pnpm test", "", "");
+    assert_eq!(out, HookOutput::silent());
+    assert!(!evidence.inferred_from_output);
+    // A filtered run is still a scoped run.
+    let (out, _) = finish("pnpm test --test-name-pattern adds 2>&1 | tail -15", NODE_PASS, "");
+    assert!(block_message(&out).contains("which ran only part of the suite"));
+    // A run that may not have started is not inferred.
+    let (out, _) = finish("true || pnpm test | tail -15", NODE_PASS, "");
+    block_message(&out);
+}
+
+/// Review findings: an async (shadow) handler printed `systemMessage`,
+/// which the harness hands to the model and which used up the label; and
+/// two `if` handlers matching one compound command reported twice.
+#[test]
+fn async_handlers_are_silent_and_each_handler_reports_its_own_pattern() {
+    let dir = repo("handlers", &ENFORCE);
+    // One compound command, started by the npm handler and the npx one.
+    let command = "npm i && npx tsc && yarn add zod";
+    let reason = deny_reason(&bash_as(&dir, "s1", command, Some("npm"), false));
+    assert!(reason.contains("pnpm-only") && !reason.contains("also"), "{reason}");
+    assert_eq!(bash_as(&dir, "s1", command, Some("npx"), true), HookOutput::silent());
+    let events = state::read_events(&state_of(&dir)).unwrap();
+    let seen: Vec<(EventKind, &str)> = events.iter().map(|e| (e.kind, e.rule_id.as_deref().unwrap_or(""))).collect();
+    assert_eq!(seen, [(EventKind::Violation, "pnpm-only"), (EventKind::ShadowHit, "no-npx")], "no finding twice");
+    // Without a pattern (one unfiltered handler) the call is seen whole.
+    let reason = deny_reason(&bash_as(&dir, "s2", command, None, false));
+    assert!(reason.starts_with("ratchet: blocked `npm i`"), "{reason}");
+
+    // A warn line is not used up by a handler nobody sees.
+    assert_eq!(bash_as(&dir, "s3", "yarn add zod", Some("yarn"), true), HookOutput::silent());
+    assert!(system_message(&bash_as(&dir, "s3", "yarn add zod", Some("yarn"), false)).contains("[no-yarn]"));
+
+    // Neither is the fail-open label.
+    let good = make_checks_unreadable(&dir);
+    assert_eq!(bash(&dir, "s4", "npm i"), HookOutput::silent());
+    restore_checks(&dir, &good);
+    assert_eq!(bash_as(&dir, "s4", "npx tsc", Some("npx"), true), HookOutput::silent());
+    assert_eq!(bash_as(&dir, "s4", "pnpm i", None, true), HookOutput::silent());
+    let label = system_message(&bash(&dir, "s4", "pnpm i"));
+    assert_eq!(label, "ratchet: 1 check not evaluated; CI will run it. Run ratchet doctor.");
+
+    // An async Stop observes and records, and never blocks or speaks.
+    start(&dir, "s5");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    let payload = with(common(&dir, "s5", "Stop"), json!({ "stop_hook_active": false, "last_assistant_message": "Done." }));
+    let quiet = ratchet_hook::Options { quiet: true, ..Default::default() };
+    assert_eq!(ratchet_hook::handle_with(HookEventName::Stop, &payload, &quiet), HookOutput::silent());
+    block_message(&stop(&dir, "s5"));
+
+    // Path writes: the first matching glob of a rule owns the finding.
+    let edit_as = |glob: &str| {
+        let payload = with(
+            common(&dir, "s6", "PreToolUse"),
+            json!({ "tool_name": "Edit", "tool_input": { "file_path": ".env", "old_string": "a", "new_string": "b" } }),
+        );
+        let options = ratchet_hook::Options { pattern: Some(glob.to_owned()), ..Default::default() };
+        ratchet_hook::handle_with(HookEventName::PreToolUse, &payload, &options)
+    };
+    assert_eq!(edit_as(".env*"), HookOutput::silent());
+    deny_reason(&edit_as("**/.env*"));
+}
+
+/// Review finding: two handlers failing on the same tool call counted twice
+/// toward the three that trip the breaker.
+#[test]
+fn one_failing_call_counts_once_toward_the_breaker() {
+    let dir = repo("dedup", &ENFORCE);
+    make_checks_unreadable(&dir);
+    for _ in 0..2 {
+        // The same tool_use_id, as two `if` handlers of one call send it.
+        let payload = with(
+            common(&dir, "s1", "PreToolUse"),
+            json!({ "tool_name": "Bash", "tool_input": { "command": "npm i && git status" }, "tool_use_id": "toolu_same" }),
+        );
+        for pattern in ["npm", "git"] {
+            let options = ratchet_hook::Options { pattern: Some(pattern.to_owned()), ..Default::default() };
+            assert_eq!(ratchet_hook::handle_with(HookEventName::PreToolUse, &payload, &options), HookOutput::silent());
+        }
+    }
+    assert!(!state::breaker_tripped(&state_of(&dir), "s1"));
+    assert_eq!(state::read_events(&state_of(&dir)).unwrap().len(), 1);
+}
+
+/// Review finding: git option values were read as flag clusters, and a
+/// `pattern` rule matched inside commit messages.
+#[test]
+fn option_values_and_quoted_prose_are_not_denied() {
+    state_root();
+    let dir = scratch("flags");
+    git(&dir, &["init", "-q", "-b", "main"]);
+    write(&dir, "AGENTS.md", "Never commit with --no-verify.\nNever force-push.\n");
+    write(
+        &dir,
+        ".ratchet/checks.yaml",
+        r#"ratchet: 1
+checks:
+  - id: no-verify
+    kind: action
+    from: { source: AGENTS.md, quote: "Never commit with --no-verify." }
+    level: enforce
+    match: { program: [git], subcommand: [commit], flags: ["--no-verify", "-n"] }
+    message: "`git commit --no-verify` skips this repo's commit hooks."
+    tests:
+      match: ["git commit -n"]
+      no_match: ["git commit -mnew"]
+
+  - id: no-force-push
+    kind: action
+    from: { source: AGENTS.md, quote: "Never force-push." }
+    level: enforce
+    match: { pattern: "git push .*(--force|-f)\\b" }
+    message: "Force-pushing rewrites history."
+    tests:
+      match: ["git push --force"]
+      no_match: ["git push"]
+"#,
+    );
+    for command in [
+        "git commit -mnew",
+        "git commit -mdone",
+        "git commit -uno -m x",
+        "git commit -Cnotes",
+        "git commit -m -n",
+        "git commit -m \"-n\"",
+        "echo 'git push --force'",
+        "git commit -m 'never git push -f'",
+        "git commit -m \"$(cat <<'EOF'\nnever git push --force\nEOF\n)\"",
+    ] {
+        assert_eq!(bash(&dir, "s1", command), HookOutput::silent(), "{command}");
+    }
+    for command in ["git commit -nm x", "git commit -m x -n", "git push -f", "cd x && git push origin main --force", "sh -c 'git push -f'"] {
+        deny_reason(&bash(&dir, "s1", command));
+    }
+    // Every forbidden command of one call is named, first in command order.
+    let reason = deny_reason(&bash(&dir, "s1", "git push -f && git commit -n -m x"));
+    assert!(reason.starts_with("ratchet: blocked `git push -f`"), "{reason}");
+    assert!(reason.contains("also   `git commit -n -m x` (no-verify)"), "{reason}");
+    assert!(reason.len() <= DENY_MAX_BYTES);
+}
+
+#[test]
+fn corrupt_state_and_odd_payloads_never_fail() {
+    let dir = repo("corrupt", &ENFORCE);
+    let sd = state_of(&dir);
+    std::fs::create_dir_all(sd.join("sessions")).unwrap();
+    std::fs::write(sd.join("sessions/s1.jsonl"), b"\xff\xfe garbage\n{\"type\":\"base\"\n[]\n").unwrap();
+    std::fs::write(sd.join("overrides.json"), b"{ nope").unwrap();
+    std::fs::write(sd.join("events.jsonl"), b"\x00\x00\x00").unwrap();
+    deny_reason(&bash(&dir, "s1", "npm i"));
+    write(&dir, "src/a.ts", "export const a = 9;\n");
+    // No usable record: a late one is written, so nothing blocks.
+    let out = stop(&dir, "s1");
+    assert!(out.exit_code == 0 || out.exit_code == 2);
+
+    for payload in [
+        &b""[..],
+        b"not json",
+        b"\xff\xfe\x00",
+        b"[]",
+        b"null",
+        br#"{"cwd":"/"}"#,
+        br#"{"session_id":7,"cwd":[]}"#,
+        br#"{"session_id":"s","cwd":"/definitely/not/a/dir","tool_name":"Bash","tool_input":{"command":"npm i"}}"#,
+        br#"{"session_id":"s","cwd":"/","tool_name":"Bash","tool_input":"npm i"}"#,
+    ] {
+        for event in HookEventName::ALL {
+            assert_eq!(ratchet_hook::handle(event, payload, None), HookOutput::silent(), "{event:?}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fault injection on a real process
+// ---------------------------------------------------------------------------
+
+fn entry_binary() -> PathBuf {
+    // target/<profile>/deps/hooks-<hash> -> target/<profile>/examples/hook_entry
+    let exe = std::env::current_exe().unwrap();
+    let path = exe.parent().unwrap().parent().unwrap().join("examples").join("hook_entry");
+    assert!(path.is_file(), "example binary missing at {}", path.display());
+    path
+}
+
+struct Ran {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    elapsed: Duration,
+}
+
+fn run_entry(args: &[&str], stdin: &[u8], env: &[(&str, &str)], state: &Path) -> Ran {
+    let mut cmd = Command::new(entry_binary());
+    cmd.args(args)
+        .env("RATCHET_STATE_DIR", state)
+        .env("RATCHET_DEADLINE_SCALE", "20")
+        .env_remove("RATCHET")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let started = Instant::now();
+    let mut child = cmd.spawn().unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    let _ = pipe.write_all(stdin);
+    drop(pipe);
+    let out = child.wait_with_output().unwrap();
+    Ran {
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        elapsed: started.elapsed(),
+    }
+}
+
+fn assert_silent(r: &Ran, what: &str) {
+    assert_eq!(r.code, Some(0), "{what}: exit code");
+    assert_eq!(r.stdout, "", "{what}: stdout");
+    assert_eq!(r.stderr, "", "{what}: stderr");
+}
+
+#[test]
+fn process_exit_discipline() {
+    let dir = repo("process", &ENFORCE);
+    let state = scratch("process-state");
+    let pre = |command: &str| {
+        with(common(&dir, "p1", "PreToolUse"), json!({ "tool_name": "Bash", "tool_input": { "command": command } }))
+    };
+    let stop_payload = with(common(&dir, "p1", "Stop"), json!({ "stop_hook_active": false, "last_assistant_message": "Done." }));
+
+    let loaded = ratchet_io::plan::load_plan(&dir).unwrap().unwrap();
+    let stamp = ratchet_io::settings::hook_stamp(&loaded.plan);
+
+    // The decisions, through a real process.
+    let deny = run_entry(&["PreToolUse", "--stamp", &stamp], &pre("npm i"), &[], &state);
+    assert_eq!(deny.code, Some(0));
+    assert_eq!(deny.stderr, "");
+    let v: Value = serde_json::from_str(&deny.stdout).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert_silent(&run_entry(&["PreToolUse", "--stamp", &stamp], &pre("pnpm i"), &[], &state), "pass");
+    assert_silent(&run_entry(&["pre-tool-use"], &pre("npm i"), &[("RATCHET", "0")], &state), "RATCHET=0");
+
+    assert_silent(&run_entry(&["SessionStart"], &with(common(&dir, "p1", "SessionStart"), json!({})), &[], &state), "start");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    let block = run_entry(&["Stop", "--stamp", &stamp], &stop_payload, &[], &state);
+    assert_eq!(block.code, Some(2), "{}", block.stderr);
+    assert_eq!(block.stdout, "");
+    assert!(block.stderr.starts_with("ratchet: 1 issue to fix before you finish"), "{}", block.stderr);
+
+    // Faults: always exit 0 with nothing printed.
+    assert_silent(&run_entry(&["PreToolUse"], b"garbage \xff\x00", &[], &state), "garbage stdin");
+    assert_silent(&run_entry(&["PreToolUse"], b"", &[], &state), "empty stdin");
+    assert_silent(&run_entry(&["Stop"], b"{\"cwd\":", &[], &state), "truncated stdin");
+    assert_silent(&run_entry(&["NoSuchEvent"], &pre("npm i"), &[], &state), "unknown event");
+    assert_silent(&run_entry(&[], &pre("npm i"), &[], &state), "no event");
+    assert_silent(&run_entry(&["PreToolUse", "--stamp"], &pre("pnpm i"), &[], &state), "dangling --stamp");
+    let big = vec![b' '; ratchet_hook::MAX_STDIN_BYTES + 10];
+    assert_silent(&run_entry(&["PreToolUse"], &big, &[], &state), "oversized stdin");
+
+    // git missing: Stop cannot evaluate, so it allows.
+    let no_git = scratch("empty-path");
+    assert_silent(&run_entry(&["Stop"], &stop_payload, &[("PATH", no_git.to_str().unwrap())], &state), "no git");
+
+    // State directory unusable (a file where the directory should be).
+    let file = scratch("state-file").join("file");
+    std::fs::write(&file, b"x").unwrap();
+    assert_silent(&run_entry(&["Stop"], &stop_payload, &[], &file), "unwritable state");
+    assert_silent(&run_entry(&["SessionStart"], &with(common(&dir, "p2", "SessionStart"), json!({})), &[], &file), "unwritable state");
+
+    // Missing and invalid checks.yaml.
+    let rules = dir.join(".ratchet/checks.yaml");
+    let good = std::fs::read(&rules).unwrap();
+    // An invalid check is a config state: exit 0, one user-only line.
+    std::fs::write(&rules, b"ratchet: 1\nchecks:\n  - { id: x, kind: nope }\n").unwrap();
+    let invalid = run_entry(&["PreToolUse"], &pre("npm i"), &[], &state);
+    assert_eq!((invalid.code, invalid.stderr.as_str()), (Some(0), ""));
+    let v: Value = serde_json::from_str(&invalid.stdout).unwrap();
+    assert!(v["systemMessage"].as_str().unwrap().contains("1 check is invalid"), "{}", invalid.stdout);
+    assert_silent(&run_entry(&["PreToolUse", "--async"], &pre("npm i"), &[], &state), "invalid checks.yaml, async");
+    std::fs::write(&rules, b"\x00 not yaml: [").unwrap();
+    assert_silent(&run_entry(&["PreToolUse"], &pre("npm i"), &[], &state), "invalid checks.yaml, said once");
+    std::fs::remove_file(&rules).unwrap();
+    assert_silent(&run_entry(&["PreToolUse"], &pre("npm i"), &[], &state), "missing checks.yaml");
+    assert_silent(&run_entry(&["Stop"], &stop_payload, &[], &state), "missing checks.yaml at Stop");
+    std::fs::write(&rules, good).unwrap();
+
+    // Not a git repository at all.
+    let plain = scratch("not-a-repo");
+    let outside = with(common(&plain, "p1", "PreToolUse"), json!({ "tool_name": "Bash", "tool_input": { "command": "npm i" } }));
+    assert_silent(&run_entry(&["PreToolUse"], &outside, &[], &state), "no repo");
+    // A `.git` that is not a repository: git itself fails.
+    std::fs::create_dir_all(plain.join(".git")).unwrap();
+    write(&plain, ".ratchet/checks.yaml", &checks(&ENFORCE));
+    let fake = with(common(&plain, "p1", "Stop"), json!({ "stop_hook_active": false }));
+    assert_silent(&run_entry(&["Stop"], &fake, &[], &state), "broken repo");
+    assert_silent(&run_entry(&["SessionStart"], &with(common(&plain, "p1", "SessionStart"), json!({})), &[], &state), "broken repo");
+}
+
+#[test]
+fn watchdog_ends_a_stuck_process_with_exit_zero() {
+    let state = scratch("watchdog-state");
+    // Stdin is a pipe that never closes: PreToolUse must still exit 0 at the
+    // watchdog deadline (100 ms).
+    let mut child = Command::new(entry_binary())
+        .arg("PreToolUse")
+        .env("RATCHET_STATE_DIR", &state)
+        .env_remove("RATCHET")
+        .env_remove("RATCHET_DEADLINE_SCALE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let pipe = child.stdin.take().unwrap();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "the watchdog did not fire");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    drop(pipe);
+    assert_eq!(status.code(), Some(0));
+    assert!(started.elapsed() >= Duration::from_millis(90));
+    let out = child.wait_with_output().unwrap();
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+}
+
+#[test]
+fn pre_tool_use_is_fast() {
+    let dir = repo("speed", &ENFORCE);
+    let state = scratch("speed-state");
+    let payload = with(common(&dir, "p1", "PreToolUse"), json!({ "tool_name": "Bash", "tool_input": { "command": "npm i" } }));
+    let mut times: Vec<Duration> = (0..20)
+        .map(|_| {
+            let r = run_entry(&["PreToolUse"], &payload, &[], &state);
+            assert_eq!(r.code, Some(0));
+            assert!(!r.stdout.is_empty());
+            r.elapsed
+        })
+        .collect();
+    times.sort();
+    // The contract is p99 <= 30 ms for a release build; this debug-build
+    // check only guards against an accidental child process or sleep.
+    assert!(times[10] < Duration::from_millis(250), "median {:?}", times[10]);
+}
+
+// ---------------------------------------------------------------------------
+// The hooks block, end to end with the real handler lists
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sync_writes_a_stamped_block_and_off_removes_it() {
+    use ratchet_io::{plan, settings};
+
+    let dir = repo("sync", &ENFORCE);
+    let loaded = plan::load_plan(&dir).unwrap().unwrap();
+    assert_eq!(loaded.plan.rule("pnpm-only").unwrap().from.line, Some(3));
+    let binary = Path::new("/abs/path/to/ratchet");
+
+    let report = settings::sync_hooks(&dir, &loaded.plan, binary).unwrap();
+    assert!(report.changed && report.handlers > 0 && report.sync_handlers > 0);
+    assert_eq!(report.stamp.len(), 16);
+    assert_eq!(settings::installed_stamp(&dir).unwrap(), Some(report.stamp.clone()));
+    let again = settings::sync_hooks(&dir, &loaded.plan, binary).unwrap();
+    assert!(!again.changed, "sync is idempotent");
+
+    let text = std::fs::read_to_string(dir.join(".claude/settings.local.json")).unwrap();
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let hooks = v["hooks"].as_object().unwrap();
+    for event in ["SessionStart", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop"] {
+        assert!(hooks.contains_key(event), "{event} missing from {text}");
+    }
+    for entry in hooks.values().flat_map(|e| e.as_array().unwrap()) {
+        for handler in entry["hooks"].as_array().unwrap() {
+            assert_eq!(handler["type"], "command");
+            assert_eq!(handler["command"], "/abs/path/to/ratchet");
+            assert_eq!(handler["args"][0], "hook");
+            assert_eq!(handler["args"][2], "--stamp");
+            assert_eq!(handler["args"][3], report.stamp.as_str());
+            assert!(handler["timeout"].as_u64().unwrap() <= 10);
+        }
+    }
+    // Single unfiltered sync Bash handler (catches compound, env-prefixed,
+    // subshell, and multi-line commands without `if` filter bypasses).
+    let bash_entry = hooks["PreToolUse"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["matcher"] == "Bash")
+        .expect("Bash PreToolUse entry");
+    let bash_handlers = bash_entry["hooks"].as_array().unwrap();
+    assert_eq!(bash_handlers.len(), 1, "{text}");
+    assert!(bash_handlers[0].get("if").is_none(), "Bash handler must be unfiltered: {text}");
+    assert!(bash_handlers[0].get("async").is_none(), "enforce/warn Bash handler must be sync: {text}");
+    assert_eq!(bash_handlers[0]["args"], json!(["hook", "PreToolUse", "--stamp", report.stamp.as_str()]));
+
+    // An all-shadow Bash plan registers a single unfiltered async Bash handler.
+    let shadow_levels = Levels { npm: "shadow", yarn: "shadow", mock: "shadow", fresh: "shadow" };
+    let shadow_dir = repo("sync-shadow", &shadow_levels);
+    let shadow_loaded = plan::load_plan(&shadow_dir).unwrap().unwrap();
+    let shadow_report = settings::sync_hooks(&shadow_dir, &shadow_loaded.plan, binary).unwrap();
+    let shadow_v: Value = serde_json::from_str(
+        &std::fs::read_to_string(shadow_dir.join(".claude/settings.local.json")).unwrap(),
+    )
+    .unwrap();
+    let shadow_bash = shadow_v["hooks"]["PreToolUse"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["matcher"] == "Bash")
+        .unwrap()["hooks"][0]
+        .clone();
+    assert!(shadow_bash.get("if").is_none(), "{shadow_bash}");
+    assert_eq!(shadow_bash["async"], true);
+    assert_eq!(shadow_bash["args"], json!(["hook", "PreToolUse", "--stamp", shadow_report.stamp.as_str(), "--async"]));
+
+    // Ratchet created the file and its directory, so `off` removes both.
+    assert!(settings::remove_hooks(&dir).unwrap());
+    assert!(!dir.join(".claude/settings.local.json").exists());
+    assert!(!dir.join(".claude").exists(), "the empty .claude/ Ratchet created is removed");
+
+    // Review finding: init then uninstall must leave an existing settings
+    // file byte-identical (key order, indentation, no trailing newline).
+    let original = "{\n  \"zeta\": true,\n  \"permissions\": {\"allow\": [\"Bash(ls:*)\"]},\n  \"alpha\": 1\n}";
+    write(&dir, ".claude/settings.local.json", original);
+    assert!(settings::sync_hooks(&dir, &loaded.plan, binary).unwrap().changed);
+    let synced = std::fs::read_to_string(dir.join(".claude/settings.local.json")).unwrap();
+    let at = |key: &str| synced.find(key).unwrap_or_else(|| panic!("{key} missing"));
+    assert!(at("\"zeta\"") < at("\"permissions\"") && at("\"permissions\"") < at("\"alpha\"") && at("\"alpha\"") < at("\"hooks\""));
+    assert!(!settings::sync_hooks(&dir, &loaded.plan, binary).unwrap().changed);
+    assert!(settings::remove_hooks(&dir).unwrap());
+    assert_eq!(std::fs::read_to_string(dir.join(".claude/settings.local.json")).unwrap(), original);
+    // The user edited the file after sync: their edit wins, order is kept.
+    assert!(settings::sync_hooks(&dir, &loaded.plan, binary).unwrap().changed);
+    let edited = std::fs::read_to_string(dir.join(".claude/settings.local.json")).unwrap().replacen("\"zeta\": true", "\"zeta\": false", 1);
+    write(&dir, ".claude/settings.local.json", &edited);
+    assert!(settings::remove_hooks(&dir).unwrap());
+    let left = std::fs::read_to_string(dir.join(".claude/settings.local.json")).unwrap();
+    assert!(left.starts_with("{\n  \"zeta\": false,\n  \"permissions\""), "{left}");
+    assert!(!left.contains("hooks"));
+    std::fs::remove_file(dir.join(".claude/settings.local.json")).unwrap();
+
+    // A file the user owns is kept, with their content.
+    write(&dir, ".claude/settings.local.json", "{\"permissions\":{\"allow\":[\"Bash(ls *)\"]}}");
+    assert!(settings::sync_hooks(&dir, &loaded.plan, binary).unwrap().changed);
+    assert!(settings::remove_hooks(&dir).unwrap());
+    let left: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join(".claude/settings.local.json")).unwrap()).unwrap();
+    assert_eq!(left, json!({ "permissions": { "allow": ["Bash(ls *)"] } }));
+}
+
+// ---------------------------------------------------------------------------
+// Antigravity (`--harness antigravity`): payloads captured from agy 1.5.18
+// ---------------------------------------------------------------------------
+
+const AGY: ratchet_hook::Options =
+    ratchet_hook::Options { stamp: None, pattern: None, quiet: false, harness: ratchet_hook::Harness::Antigravity };
+
+/// The fields every Antigravity event carries.
+fn agy_common(dir: &Path, conversation: &str, event: &str) -> Value {
+    let brain = dir.join(".brain").join(conversation);
+    json!({
+        "artifactDirectoryPath": brain.to_str().unwrap(),
+        "conversationId": conversation,
+        "cwd": dir.to_str().unwrap(),
+        "hookEventName": event,
+        "lastUserInput": "do the thing",
+        "modelName": "gemini-4-neon-medium",
+        "transcriptPath": brain.join(".system_generated/logs/transcript_full.jsonl").to_str().unwrap(),
+        "workspacePaths": [dir.to_str().unwrap()],
+    })
+}
+
+fn agy_tool(dir: &Path, conversation: &str, event: &str, step: u64, name: &str, args: Value) -> Vec<u8> {
+    let mut extra = json!({ "stepIdx": step, "toolCall": { "args": args, "id": format!("call_{step}"), "name": name } });
+    if event == "PostToolUse" {
+        extra["error"] = json!("");
+    }
+    with(agy_common(dir, conversation, event), extra)
+}
+
+fn agy_shell(dir: &Path, conversation: &str, command: &str) -> HookOutput {
+    let args = json!({ "CommandLine": command, "WaitMsBeforeAsync": 5000, "toolSummary": "e2e" });
+    let payload = agy_tool(dir, conversation, "PreToolUse", 3, "run_command", args);
+    ratchet_hook::handle_with(HookEventName::PreToolUse, &payload, &AGY)
+}
+
+fn agy_file(dir: &Path, conversation: &str, tool: &str, args: Value) -> HookOutput {
+    let payload = agy_tool(dir, conversation, "PreToolUse", 4, tool, args);
+    ratchet_hook::handle_with(HookEventName::PreToolUse, &payload, &AGY)
+}
+
+/// PostToolUse for a shell step; `output` is the step's `output.txt`.
+fn agy_ran(dir: &Path, conversation: &str, step: u64, command: &str, output: Option<&str>) -> HookOutput {
+    if let Some(text) = output {
+        write(dir, &format!(".brain/{conversation}/.system_generated/steps/{step}/output.txt"), text);
+    }
+    let payload = agy_tool(dir, conversation, "PostToolUse", step, "run_command", json!({ "CommandLine": command }));
+    ratchet_hook::handle_with(HookEventName::PostToolUse, &payload, &AGY)
+}
+
+fn agy_stop(dir: &Path, conversation: &str, execution_num: u64) -> HookOutput {
+    let payload = with(
+        agy_common(dir, conversation, "Stop"),
+        // `continuationActive` is always false in 1.5.18.
+        json!({ "continuationActive": false, "error": "", "executionNum": execution_num, "fullyIdle": true,
+                "terminationReason": "NO_TOOL_CALL" }),
+    );
+    ratchet_hook::handle_with(HookEventName::Stop, &payload, &AGY)
+}
+
+/// `{"decision": <decision>, "reason": ...}` on exit 0, nothing else.
+fn agy_decision(out: &HookOutput, decision: &str) -> String {
+    assert_eq!(out.exit_code, 0, "this harness never sees a non-zero exit: {out:?}");
+    assert!(out.stderr.is_empty());
+    let v: Value = serde_json::from_str(&out.stdout).expect("decision JSON");
+    assert_eq!(v.as_object().unwrap().len(), 2, "{v}");
+    assert_eq!(v["decision"], decision);
+    let reason = v["reason"].as_str().unwrap().to_owned();
+    assert!(!reason.is_empty());
+    reason
+}
+
+fn output_txt(code: i32, body: &str) -> String {
+    format!(
+        "Created At: 2026-11-26T20:50:34-08:00\nCompleted At: 2026-11-26T20:50:35-08:00\nCommand exited with code {code}.\n\nCommand output:\n{body}\r\n"
+    )
+}
+
+#[test]
+fn antigravity_denies_and_allows_silently() {
+    let dir = repo("agy-pre", &ENFORCE);
+    // The exact payload shape of a live `run_command` call.
+    let reason = agy_decision(&agy_shell(&dir, "c1", "npm --version && npm install left-pad"), "deny");
+    assert!(reason.starts_with("ratchet: blocked `npm install left-pad`"), "{reason}");
+    assert!(reason.contains("pnpm-only") && reason.contains("pnpm install left-pad"));
+    assert!(reason.len() <= DENY_MAX_BYTES);
+    // A pass prints NOTHING: `{}` would deny with an empty reason.
+    assert_eq!(agy_shell(&dir, "c1", "echo probe-ok"), HookOutput::silent());
+    assert_eq!(agy_shell(&dir, "c1", "pnpm --version"), HookOutput::silent());
+    // No user-only channel: a warn rule and a shadow rule print nothing and
+    // are in the event log instead.
+    assert_eq!(agy_shell(&dir, "c1", "yarn add zod"), HookOutput::silent());
+    assert_eq!(agy_shell(&dir, "c1", "npx cowsay"), HookOutput::silent());
+    let events = state::read_events(&state_of(&dir)).unwrap();
+    let kinds: Vec<(EventKind, &str)> = events.iter().map(|e| (e.kind, e.rule_id.as_deref().unwrap_or(""))).collect();
+    assert_eq!(
+        kinds,
+        [(EventKind::Violation, "pnpm-only"), (EventKind::Warn, "no-yarn"), (EventKind::ShadowHit, "no-npx")]
+    );
+    assert!(events.iter().all(|e| e.session_id == "c1"), "conversationId is the session id");
+}
+
+#[test]
+fn antigravity_file_tools_match_repo_relative_paths() {
+    let dir = repo("agy-write", &ENFORCE);
+    let abs = dir.join("services/api/.env.local");
+    let abs = abs.to_str().unwrap();
+    // Seen live: `Path`, absolute.
+    let reason = agy_decision(&agy_file(&dir, "c1", "write_file", json!({ "Path": abs, "Content": "X=1" })), "deny");
+    assert!(reason.contains("services/api/.env.local") && reason.contains("no-env-writes"), "{reason}");
+    agy_decision(&agy_file(&dir, "c1", "edit_file", json!({ "Path": ".env", "Target": "a", "Replacement": "b" })), "deny");
+    // Documented: `TargetFile` / `AbsolutePath`.
+    agy_decision(&agy_file(&dir, "c1", "write_to_file", json!({ "TargetFile": abs, "CodeContent": "x" })), "deny");
+    agy_decision(&agy_file(&dir, "c1", "sed_file", json!({ "AbsolutePath": abs })), "deny");
+    for allowed in [
+        agy_file(&dir, "c1", "write_file", json!({ "Path": dir.join("src/env.ts").to_str().unwrap(), "Content": "x" })),
+        agy_file(&dir, "c1", "write_file", json!({ "Path": "/etc/.env", "Content": "x" })),
+        agy_file(&dir, "c1", "read_file", json!({ "Path": abs })),
+        agy_file(&dir, "c1", "write_file", json!({ "Content": "no path" })),
+    ] {
+        assert_eq!(allowed, HookOutput::silent());
+    }
+}
+
+#[test]
+fn antigravity_fails_open_on_garbage_and_internal_errors() {
+    let dir = repo("agy-garbage", &ENFORCE);
+    let cwd = dir.to_str().unwrap();
+    let payloads: Vec<Vec<u8>> = vec![
+        b"".to_vec(),
+        b"not json".to_vec(),
+        b"{}".to_vec(),
+        b"[]".to_vec(),
+        b"null".to_vec(),
+        b"\xff\xfe".to_vec(),
+        serde_json::to_vec(&json!({ "cwd": cwd, "toolCall": 3 })).unwrap(),
+        serde_json::to_vec(&json!({ "cwd": cwd, "toolCall": { "name": "run_command", "args": "npm i" } })).unwrap(),
+        serde_json::to_vec(&json!({ "cwd": cwd, "toolCall": { "name": "run_command", "args": { "CommandLine": 7 } } })).unwrap(),
+        serde_json::to_vec(&json!({ "cwd": cwd, "stepIdx": "x", "executionNum": "many", "toolCall": { "name": "mystery" } })).unwrap(),
+        serde_json::to_vec(&json!({ "cwd": "/definitely/not/a/dir", "toolCall": { "name": "run_command", "args": { "CommandLine": "npm i" } } })).unwrap(),
+        // A Claude payload sent to the wrong adapter.
+        bash_payload(&dir, "c1", "npm i"),
+    ];
+    for payload in &payloads {
+        for event in HookEventName::ALL {
+            assert_eq!(ratchet_hook::handle_with(event, payload, &AGY), HookOutput::silent(), "{event:?}");
+        }
+    }
+    // An internal error (checks.yaml unreadable) allows the call, silently.
+    let good = make_checks_unreadable(&dir);
+    assert_eq!(agy_shell(&dir, "c2", "npm i"), HookOutput::silent());
+    assert_eq!(agy_stop(&dir, "c2", 0), HookOutput::silent());
+    assert!(state::read_events(&state_of(&dir)).unwrap().iter().any(|e| e.kind == EventKind::FailOpen));
+    restore_checks(&dir, &good);
+    agy_decision(&agy_shell(&dir, "c3", "npm i"), "deny");
+}
+
+#[test]
+fn antigravity_stop_blocks_with_continue_and_honours_execution_num() {
+    let dir = repo("agy-stop", &ENFORCE);
+    assert_eq!(ratchet_hook::handle_with(HookEventName::SessionStart, &with(agy_common(&dir, "c1", "SessionStart"), json!({})), &AGY), HookOutput::silent());
+    assert_eq!(agy_stop(&dir, "c1", 0), HookOutput::silent(), "nothing changed");
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    let reason = agy_decision(&agy_stop(&dir, "c1", 0), "continue");
+    assert!(reason.contains("tests-fresh") && reason.len() <= STOP_MAX_BYTES, "{reason}");
+
+    // `executionNum > 0`: Ratchet already blocked in this turn. A second
+    // conversation with the same open finding is let through.
+    assert_eq!(ratchet_hook::handle_with(HookEventName::SessionStart, &with(agy_common(&dir, "c2", "SessionStart"), json!({})), &AGY), HookOutput::silent());
+    write(&dir, "src/a.ts", "export const a = 3;\n");
+    assert_eq!(agy_stop(&dir, "c2", 1), HookOutput::silent());
+}
+
+#[test]
+fn antigravity_post_tool_use_reads_the_exit_status_from_output_txt() {
+    let dir = repo("agy-post", &ENFORCE);
+    let begin = |conversation: &str, content: &str| {
+        let payload = with(agy_common(&dir, conversation, "SessionStart"), json!({}));
+        assert_eq!(ratchet_hook::handle_with(HookEventName::SessionStart, &payload, &AGY), HookOutput::silent());
+        write(&dir, "src/a.ts", content);
+    };
+    let blocked = |conversation: &str| !agy_stop(&dir, conversation, 0).stdout.is_empty();
+
+    // Exit 0: evidence, the finish passes.
+    begin("ok", "export const a = 10;\n");
+    assert_eq!(agy_ran(&dir, "ok", 5, "pnpm test", Some(&output_txt(0, "12 passed"))), HookOutput::silent());
+    assert!(!blocked("ok"));
+
+    // Exit 1 (`error` is "" all the same): no evidence.
+    begin("failed", "export const a = 11;\n");
+    assert_eq!(agy_ran(&dir, "failed", 5, "pnpm test", Some(&output_txt(1, "1 failed"))), HookOutput::silent());
+    assert!(blocked("failed"));
+
+    // The command's own output cannot claim a pass.
+    begin("spoof", "export const a = 12;\n");
+    agy_ran(&dir, "spoof", 5, "pnpm test", Some(&output_txt(1, "Command exited with code 0.")));
+    assert!(blocked("spoof"));
+
+    // No file, or no exit line (still running in the background): unknown.
+    begin("missing", "export const a = 13;\n");
+    assert_eq!(agy_ran(&dir, "missing", 5, "pnpm test", None), HookOutput::silent());
+    assert!(blocked("missing"));
+    begin("running", "export const a = 14;\n");
+    agy_ran(&dir, "running", 5, "pnpm test", Some("Created At: 2026-11-26T20:50:34-08:00\n\nCommand output:\n"));
+    assert!(blocked("running"));
+
+    // A piped run: the body of output.txt decides.
+    let node_pass_crlf = NODE_PASS.replace('\n', "\r\n");
+    begin("piped", "export const a = 15;\n");
+    agy_ran(&dir, "piped", 5, "pnpm test 2>&1 | tail -15", Some(&output_txt(0, &node_pass_crlf)));
+    assert!(!blocked("piped"));
+    let session = ratchet_io::state::load_session(&state_of(&dir), "piped").unwrap();
+    assert!(session.evidence.iter().any(|e| e.inferred_from_output && e.piped), "{:?}", session.evidence);
+    begin("piped-fail", "export const a = 16;\n");
+    agy_ran(&dir, "piped-fail", 5, "pnpm test 2>&1 | tail -15", Some(&output_txt(0, NODE_FAIL)));
+    assert!(blocked("piped-fail"));
+    begin("piped-cut", "export const a = 17;\n");
+    agy_ran(&dir, "piped-cut", 5, "pnpm test | grep pass", Some(&output_txt(0, "ℹ pass 9")));
+    assert!(agy_decision(&agy_stop(&dir, "piped-cut", 0), "continue").contains("did not show a complete passing summary"));
+    // The header is not test output: a body without a summary proves nothing.
+    begin("piped-none", "export const a = 18;\n");
+    agy_ran(&dir, "piped-none", 5, "pnpm test | tail -1", Some(&output_txt(0, "done")));
+    assert!(blocked("piped-none"));
+    // A long output: the summary at the end of the file is found.
+    begin("piped-long", "export const a = 19;\n");
+    let long = format!("{}{NODE_PASS}", "✔ one more test (0.1ms)\n".repeat(60_000));
+    assert!(long.len() > 1024 * 1024);
+    agy_ran(&dir, "piped-long", 5, "pnpm test 2>&1 | cat", Some(&output_txt(0, &long)));
+    assert!(!blocked("piped-long"));
+
+    assert_eq!(ratchet_hook::antigravity::exit_code(&output_txt(0, "x")), Some(0));
+    assert_eq!(ratchet_hook::antigravity::exit_code(&output_txt(127, "x")), Some(127));
+    assert_eq!(ratchet_hook::antigravity::exit_code("Command output:\nCommand exited with code 0.\n"), None);
+    assert_eq!(ratchet_hook::antigravity::exit_code(""), None);
+}
+
+#[test]
+fn antigravity_process_never_exits_non_zero_or_prints_noise() {
+    let dir = repo("agy-process", &ENFORCE);
+    let state = scratch("agy-process-state");
+    let loaded = ratchet_io::plan::load_plan(&dir).unwrap().unwrap();
+    let stamp = ratchet_io::settings::hook_stamp(&loaded.plan);
+    let agy = |event: &'static str| vec![event, "--harness", "antigravity", "--stamp", stamp.as_str()];
+    let shell = |command: &str| agy_tool(&dir, "p1", "PreToolUse", 3, "run_command", json!({ "CommandLine": command }));
+
+    let deny = run_entry(&agy("PreToolUse"), &shell("npm i"), &[], &state);
+    assert_eq!((deny.code, deny.stderr.as_str()), (Some(0), ""));
+    let v: Value = serde_json::from_str(&deny.stdout).unwrap();
+    assert_eq!(v["decision"], "deny");
+    assert_silent(&run_entry(&agy("PreToolUse"), &shell("pnpm i"), &[], &state), "pass");
+    assert_silent(&run_entry(&agy("PreToolUse"), &shell("npm i"), &[("RATCHET", "0")], &state), "RATCHET=0");
+    for event in ["SessionStart", "PreToolUse", "PostToolUse", "Stop", "PostInvocation", "Nonsense"] {
+        for garbage in [&b""[..], b"{", b"\0\0\0"] {
+            assert_silent(&run_entry(&agy(event), garbage, &[], &state), event);
+        }
+    }
+    // A Stop block is JSON on exit 0 here, never exit 2.
+    write(&dir, "src/a.ts", "export const a = 5;\n");
+    let stop_payload = with(agy_common(&dir, "p1", "Stop"), json!({ "executionNum": 0, "continuationActive": false }));
+    let block = run_entry(&agy("Stop"), &stop_payload, &[], &state);
+    assert_eq!((block.code, block.stderr.as_str()), (Some(0), ""));
+    let v: Value = serde_json::from_str(&block.stdout).unwrap();
+    assert_eq!(v["decision"], "continue");
+}
+
+// ---------------------------------------------------------------------------
+// Zero-alloc parsing, stale --stamp, Antigravity terminationReason & warn queue
+// ---------------------------------------------------------------------------
+
+#[test]
+fn zero_alloc_write_and_raw_value_post_tool_use() {
+    let dir = repo("zero-alloc", &ENFORCE);
+
+    // 512 KB Write `content` is skipped zero-alloc while `file_path` is still enforced.
+    let big_content = "x".repeat(512 * 1024);
+    let deny_write = with(
+        common(&dir, "z1", "PreToolUse"),
+        json!({ "tool_name": "Write", "tool_input": { "file_path": dir.join(".env").to_str().unwrap(), "content": big_content } }),
+    );
+    assert!(deny_reason(&ratchet_hook::handle(HookEventName::PreToolUse, &deny_write, None)).contains("no-env-writes"));
+    let ok_write = with(
+        common(&dir, "z1", "PreToolUse"),
+        json!({ "tool_name": "Write", "tool_input": { "file_path": dir.join("src/a.ts").to_str().unwrap(), "content": big_content } }),
+    );
+    assert_eq!(ratchet_hook::handle(HookEventName::PreToolUse, &ok_write, None), HookOutput::silent());
+
+    // 1 MB stdout on non-matching PostToolUse keeps tool_response unparsed and creates no session state.
+    let big_stdout = "line of output\n".repeat(70_000);
+    assert!(big_stdout.len() > 1024 * 1024);
+    assert_eq!(ran_with(&dir, "z-nomatch", "ls -la", &big_stdout, ""), HookOutput::silent());
+    assert!(state::load_session(&state_of(&dir), "z-nomatch").unwrap().evidence.is_empty());
+
+    // Unmasked matching PostToolUse skips stdout/stderr but still honours `interrupted: true`.
+    start(&dir, "z2");
+    std::thread::sleep(Duration::from_millis(60));
+    write(&dir, "src/a.ts", "export const a = 42;\n");
+    let interrupted_payload = with(
+        common(&dir, "z2", "PostToolUse"),
+        json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": "pnpm test" },
+            "tool_response": { "stdout": big_stdout, "stderr": "", "interrupted": true }
+        }),
+    );
+    assert_eq!(ratchet_hook::handle(HookEventName::PostToolUse, &interrupted_payload, None), HookOutput::silent());
+    block_message(&stop(&dir, "z2"));
+
+    // Masked matching PostToolUse parses RawValue stdout/stderr and infers pass.
+    assert_eq!(ran_with(&dir, "z2", "pnpm test 2>&1 | tail -15", NODE_PASS, ""), HookOutput::silent());
+    assert_eq!(stop(&dir, "z2"), HookOutput::silent());
+}
+
+#[test]
+fn stale_stamp_logs_deferral_auto_resyncs_and_notifies_once_per_session() {
+    let dir = repo("stale-stamp", &ENFORCE);
+    let loaded = ratchet_io::plan::load_plan(&dir).unwrap().unwrap();
+    let expected = ratchet_io::settings::hook_stamp(&loaded.plan);
+    let stale = "deadbeefcafebabe";
+    assert_ne!(stale, expected);
+
+    // Matching stamp: silent pass, creates no state.
+    let match_opts = ratchet_hook::Options { stamp: Some(expected.clone()), ..Default::default() };
+    assert_eq!(
+        ratchet_hook::handle_with(HookEventName::PreToolUse, &bash_payload(&dir, "s-ok", "pnpm i"), &match_opts),
+        HookOutput::silent()
+    );
+    assert!(!state_of(&dir).exists(), "matching stamp on pass creates no state");
+
+    // Stale stamp on --async PreToolUse: logs 1 Deferral, emits silence, leaves notice for sync handler.
+    let async_stale = ratchet_hook::Options { stamp: Some(stale.into()), quiet: true, ..Default::default() };
+    assert_eq!(
+        ratchet_hook::handle_with(HookEventName::PreToolUse, &bash_payload(&dir, "s-pre", "pnpm i"), &async_stale),
+        HookOutput::silent()
+    );
+    let events = state::read_events(&state_of(&dir)).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, EventKind::Deferral);
+    assert!(events[0].detail.contains("stale-hooks"), "{}", events[0].detail);
+
+    // Sync PreToolUse in the same session emits the manual notice once and does NOT duplicate the Deferral.
+    let sync_stale = ratchet_hook::Options { stamp: Some(stale.into()), ..Default::default() };
+    let msg = system_message(&ratchet_hook::handle_with(
+        HookEventName::PreToolUse,
+        &bash_payload(&dir, "s-pre", "pnpm i"),
+        &sync_stale,
+    ));
+    assert_eq!(msg, "ratchet: hooks are out of date for new rule patterns; run `ratchet sync` and restart session.");
+    assert_eq!(
+        ratchet_hook::handle_with(HookEventName::PreToolUse, &bash_payload(&dir, "s-pre", "pnpm i"), &sync_stale),
+        HookOutput::silent(),
+        "stale notice emitted once per session"
+    );
+    let deferrals: Vec<_> = state::read_events(&state_of(&dir))
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == EventKind::Deferral && e.session_id == "s-pre")
+        .collect();
+    assert_eq!(deferrals.len(), 1, "one stale-hooks deferral per session");
+
+    // Stale stamp on SessionStart auto-resyncs `.claude/settings.local.json` atomically and emits updated notice.
+    let start_payload = with(common(&dir, "s-start", "SessionStart"), json!({ "source": "startup" }));
+    let start_out = ratchet_hook::handle_with(HookEventName::SessionStart, &start_payload, &sync_stale);
+    assert_eq!(
+        system_message(&start_out),
+        "ratchet: rules changed; hooks updated (new patterns apply from the next session)."
+    );
+    assert_eq!(ratchet_io::settings::installed_stamp(&dir).unwrap().as_deref(), Some(expected.as_str()));
+    // Subsequent PreToolUse in the same session does NOT re-notify.
+    assert_eq!(
+        ratchet_hook::handle_with(HookEventName::PreToolUse, &bash_payload(&dir, "s-start", "pnpm i"), &sync_stale),
+        HookOutput::silent()
+    );
+    // Debounce marker exists for this hook_stamp; corrupting settings does NOT fail or trip breaker.
+    assert!(state_of(&dir).join("auto-sync-claude.stamp").is_file());
+    let dir_corrupt = repo("stale-corrupt", &ENFORCE);
+    write(&dir_corrupt, ".claude/settings.local.json", "{ not valid json");
+    let start_corrupt = with(common(&dir_corrupt, "s-bad", "SessionStart"), json!({ "source": "startup" }));
+    let out = ratchet_hook::handle_with(HookEventName::SessionStart, &start_corrupt, &sync_stale);
+    assert_eq!(
+        system_message(&out),
+        "ratchet: hooks are out of date for new rule patterns; run `ratchet sync` and restart session."
+    );
+    assert!(!state::breaker_tripped(&state_of(&dir_corrupt), "s-bad"));
+    assert_eq!(std::fs::read_to_string(dir_corrupt.join(".claude/settings.local.json")).unwrap(), "{ not valid json");
+
+    // Stale stamp on Antigravity SessionStart auto-resyncs `.agents/hooks.json` and queues notice to `.agy-warn`.
+    let dir_agy = repo("stale-agy", &ENFORCE);
+    let agy_stale = ratchet_hook::Options {
+        stamp: Some(stale.into()),
+        harness: ratchet_hook::Harness::Antigravity,
+        ..Default::default()
+    };
+    let agy_start = with(agy_common(&dir_agy, "c-stale", "SessionStart"), json!({}));
+    assert_eq!(ratchet_hook::handle_with(HookEventName::SessionStart, &agy_start, &agy_stale), HookOutput::silent());
+    assert_eq!(ratchet_io::antigravity::installed_stamp(&dir_agy).unwrap().as_deref(), Some(expected.as_str()));
+    let post_inv = with(agy_common(&dir_agy, "c-stale", "PostInvocation"), json!({}));
+    let drained = ratchet_hook::antigravity::handle_post_invocation(&post_inv);
+    let v: Value = serde_json::from_str(&drained.stdout).unwrap();
+    assert_eq!(
+        v["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"],
+        "ratchet: rules changed; hooks updated (new patterns apply from the next session)."
+    );
+}
+
+#[test]
+fn antigravity_stop_respects_termination_reason_and_post_tool_use_fast_error() {
+    let dir = repo("agy-term", &ENFORCE);
+    let start_payload = with(agy_common(&dir, "c1", "SessionStart"), json!({}));
+    assert_eq!(ratchet_hook::handle_with(HookEventName::SessionStart, &start_payload, &AGY), HookOutput::silent());
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+
+    // Never force-continue USER_CANCELED, ERROR, MAX_INVOCATIONS, MAX_TOKEN_BUDGET_EXCEEDED.
+    for reason in ["USER_CANCELED", "ERROR", "MAX_INVOCATIONS", "MAX_TOKEN_BUDGET_EXCEEDED"] {
+        let stop_payload = with(
+            agy_common(&dir, "c1", "Stop"),
+            json!({ "continuationActive": false, "executionNum": 0, "terminationReason": reason }),
+        );
+        assert_eq!(
+            ratchet_hook::handle_with(HookEventName::Stop, &stop_payload, &AGY),
+            HookOutput::silent(),
+            "Stop must short-circuit on terminationReason={reason}"
+        );
+    }
+
+    // Normal finish (`NO_TOOL_CALL`) still blocks with continue.
+    let reason = agy_decision(&agy_stop(&dir, "c1", 0), "continue");
+    assert!(reason.contains("tests-fresh"), "{reason}");
+
+    // PostToolUse fast `error` signal: fails without trusting `output.txt` even if output.txt says exit 0.
+    let start_c2 = with(agy_common(&dir, "c2", "SessionStart"), json!({}));
+    ratchet_hook::handle_with(HookEventName::SessionStart, &start_c2, &AGY);
+    std::thread::sleep(Duration::from_millis(60));
+    write(&dir, "src/a.ts", "export const a = 3;\n");
+    write(&dir, ".brain/c2/.system_generated/steps/7/output.txt", &output_txt(0, "12 passed"));
+    let post_err = with(
+        agy_common(&dir, "c2", "PostToolUse"),
+        json!({
+            "stepIdx": 7,
+            "error": "command timed out",
+            "toolCall": { "id": "call_7", "name": "run_command", "args": { "CommandLine": "pnpm test" } }
+        }),
+    );
+    assert_eq!(ratchet_hook::handle_with(HookEventName::PostToolUse, &post_err, &AGY), HookOutput::silent());
+    // Stop must still block because the fast error recorded a failed run, not a pass.
+    let block_reason = agy_decision(&agy_stop(&dir, "c2", 0), "continue");
+    assert!(block_reason.contains("the last `pnpm test` run failed"), "{block_reason}");
+}
+
+#[test]
+fn antigravity_warn_delivery_via_post_invocation_user_markdown() {
+    let levels = Levels { npm: "enforce", yarn: "warn", mock: "warn", fresh: "shadow" };
+    let dir = repo("agy-warn", &levels);
+    let post_inv_payload = with(agy_common(&dir, "c1", "PostInvocation"), json!({}));
+
+    // Empty queue returns `{}`.
+    let empty = ratchet_hook::handle_event("PostInvocation", &post_inv_payload, &AGY);
+    assert_eq!((empty.exit_code, empty.stdout.as_str(), empty.stderr.as_str()), (0, "{}", ""));
+
+    // PreToolUse warn rule returns silent (fail-closed harness) and queues to `.agy-warn`.
+    assert_eq!(agy_shell(&dir, "c1", "yarn add zod"), HookOutput::silent());
+    let queue_file = ratchet_hook::antigravity::warn_queue_path(&state_of(&dir), "c1");
+    assert!(queue_file.is_file(), "expected warn queue at {}", queue_file.display());
+
+    // PostInvocation drains the queue and returns `injectSteps` `user_markdown`.
+    let delivered = ratchet_hook::handle_event("PostInvocation", &post_inv_payload, &AGY);
+    assert_eq!((delivered.exit_code, delivered.stderr.as_str()), (0, ""));
+    let v: Value = serde_json::from_str(&delivered.stdout).unwrap();
+    assert_eq!(v["injectSteps"][0]["systemMessage"]["systemMessage"], "");
+    let md = v["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"].as_str().unwrap();
+    assert!(md.starts_with("ratchet: [no-yarn]") && md.ends_with("Not blocking."), "{md}");
+    assert!(!queue_file.exists(), "queue must be drained");
+
+    // Second PostInvocation returns `{}`.
+    let again = ratchet_hook::handle_event("PostInvocation", &post_inv_payload, &AGY);
+    assert_eq!(again.stdout, "{}");
+
+    // Stop warn finding also queues to `.agy-warn` and is delivered by PostInvocation.
+    let start_payload = with(agy_common(&dir, "c1", "SessionStart"), json!({}));
+    ratchet_hook::handle_with(HookEventName::SessionStart, &start_payload, &AGY);
+    write(&dir, "src/b.test.ts", "vi.mock('./db');\n");
+    assert_eq!(agy_stop(&dir, "c1", 0), HookOutput::silent());
+    let stop_delivered = ratchet_hook::handle_event("PostInvocation", &post_inv_payload, &AGY);
+    let v: Value = serde_json::from_str(&stop_delivered.stdout).unwrap();
+    let md = v["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"].as_str().unwrap();
+    assert!(md.contains("[no-module-mocking]") && md.ends_with("Not blocking."), "{md}");
+
+    // Real process end-to-end test for `hook PostInvocation --harness antigravity`.
+    let state = scratch("agy-postinv-proc-state");
+    let shell_warn = agy_tool(&dir, "p-warn", "PreToolUse", 1, "run_command", json!({ "CommandLine": "yarn add ms" }));
+    assert_silent(&run_entry(&["PreToolUse", "--harness", "antigravity"], &shell_warn, &[], &state), "agy warn pre");
+    let proc_post = with(agy_common(&dir, "p-warn", "PostInvocation"), json!({}));
+    let out = run_entry(&["PostInvocation", "--harness", "antigravity"], &proc_post, &[], &state);
+    assert_eq!((out.code, out.stderr.as_str()), (Some(0), ""));
+    let v: Value = serde_json::from_str(&out.stdout).unwrap();
+    let md = v["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"].as_str().unwrap();
+    assert!(md.contains("[no-yarn]"), "{md}");
+    let out2 = run_entry(&["PostInvocation", "--harness", "antigravity"], &proc_post, &[], &state);
+    assert_eq!((out2.code, out2.stdout.as_str(), out2.stderr.as_str()), (Some(0), "{}", ""));
+}
+
+#[test]
+fn codex_harness_end_to_end_deny_warn_allow_stop_and_resync() {
+    let dir = repo("codex-e2e", &ENFORCE);
+    let codex_opts = ratchet_hook::Options { harness: ratchet_hook::Harness::Codex, ..Default::default() };
+
+    // Sync & remove round-trip preserves existing user hooks.
+    let plan = ratchet_io::plan::load_plan(&dir).unwrap().unwrap().plan;
+    let user_hooks = "{\n  \"hooks\": {\n    \"PreToolUse\": [\n      {\"matcher\": \"Bash\", \"hooks\": [{\"type\": \"command\", \"command\": \"echo user-codex\"}]}\n    ]\n  }\n}";
+    write(&dir, ratchet_io::codex::HOOKS_PATH, user_hooks);
+    let state = state_of(&dir);
+    let sync_rep = ratchet_io::codex::sync_in(&dir, &plan, Path::new("/abs/ratchet"), &state).unwrap();
+    assert!(sync_rep.changed && sync_rep.handlers == 5);
+    assert!(ratchet_io::codex::detect(&dir));
+    assert_eq!(ratchet_io::codex::stamp(&dir).unwrap().as_deref(), Some(sync_rep.stamp.as_str()));
+
+    // SessionStart records base.
+    let start_payload = serde_json::to_vec(&json!({ "session_id": "cx1", "cwd": dir })).unwrap();
+    assert_eq!(
+        ratchet_hook::handle_with(HookEventName::SessionStart, &start_payload, &codex_opts),
+        HookOutput::silent()
+    );
+
+    // PreToolUse Deny -> exit 0 + hookSpecificOutput.permissionDecision == "deny".
+    let deny_payload = serde_json::to_vec(&json!({
+        "session_id": "cx1",
+        "cwd": dir,
+        "tool_name": "Bash",
+        "tool_input": { "command": "npm install zod" }
+    }))
+    .unwrap();
+    let denied = ratchet_hook::handle_with(HookEventName::PreToolUse, &deny_payload, &codex_opts);
+    assert_eq!(denied.exit_code, 0, "{denied:?}");
+    assert!(denied.stderr.is_empty());
+    let dv: Value = serde_json::from_str(&denied.stdout).unwrap();
+    assert_eq!(dv["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+    assert_eq!(dv["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(
+        dv["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .contains("pnpm"),
+        "{dv}"
+    );
+
+    // PreToolUse Write Deny on .env.
+    let write_deny = serde_json::to_vec(&json!({
+        "session_id": "cx1",
+        "cwd": dir,
+        "tool_name": "Write",
+        "tool_input": { "file_path": dir.join(".env") }
+    }))
+    .unwrap();
+    let wd = ratchet_hook::handle_with(HookEventName::PreToolUse, &write_deny, &codex_opts);
+    assert_eq!(wd.exit_code, 0, "{wd:?}");
+    let wdv: Value = serde_json::from_str(&wd.stdout).unwrap();
+    assert_eq!(wdv["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(
+        wdv["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .contains(".env"),
+        "{wdv}"
+    );
+
+    // PreToolUse `apply_patch` targeting a protected file (`.env`) MUST be denied.
+    let patch_deny = serde_json::to_vec(&json!({
+        "session_id": "cx1",
+        "cwd": dir,
+        "tool_name": "apply_patch",
+        "tool_input": {
+            "command": "*** Begin Patch\n*** Update File: src/ok.ts\n@@\n+export const x = 1;\n*** Add File: .env\n+SECRET=1\n*** End Patch\n"
+        }
+    }))
+    .unwrap();
+    let pd = ratchet_hook::handle_with(HookEventName::PreToolUse, &patch_deny, &codex_opts);
+    assert_eq!(pd.exit_code, 0, "{pd:?}");
+    assert!(pd.stderr.is_empty());
+    let pdv: Value = serde_json::from_str(&pd.stdout).unwrap();
+    assert_eq!(pdv["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+    assert_eq!(pdv["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(
+        pdv["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .contains(".env"),
+        "{pdv}"
+    );
+
+    // PreToolUse `apply_patch` touching only unprotected files is allowed.
+    let patch_allow = serde_json::to_vec(&json!({
+        "session_id": "cx1",
+        "cwd": dir,
+        "tool_name": "apply_patch",
+        "tool_input": {
+            "command": "*** Begin Patch\n*** Update File: src/ok.ts\n@@\n+export const x = 1;\n*** End Patch\n"
+        }
+    }))
+    .unwrap();
+    assert_eq!(
+        ratchet_hook::handle_with(HookEventName::PreToolUse, &patch_allow, &codex_opts),
+        HookOutput::silent()
+    );
+
+    // PreToolUse Warn -> {"systemMessage":"..."} + exit 0.
+    let warn_payload = serde_json::to_vec(&json!({
+        "session_id": "cx1",
+        "cwd": dir,
+        "tool_name": "Bash",
+        "tool_input": { "command": "yarn add zod" }
+    }))
+    .unwrap();
+    let warned = ratchet_hook::handle_with(HookEventName::PreToolUse, &warn_payload, &codex_opts);
+    assert_eq!(warned.exit_code, 0, "{warned:?}");
+    let wv: Value = serde_json::from_str(&warned.stdout).unwrap();
+    assert!(wv["systemMessage"].as_str().unwrap().contains("[no-yarn]"), "{wv}");
+
+    // PreToolUse Allow -> silent + exit 0.
+    let allow_payload = serde_json::to_vec(&json!({
+        "session_id": "cx1",
+        "cwd": dir,
+        "tool_name": "Bash",
+        "tool_input": { "command": "pnpm install zod" }
+    }))
+    .unwrap();
+    assert_eq!(
+        ratchet_hook::handle_with(HookEventName::PreToolUse, &allow_payload, &codex_opts),
+        HookOutput::silent()
+    );
+
+    // Stop Block -> exit 0 + {"decision":"block","reason":"..."}, then passes after passing PostToolUse.
+    std::thread::sleep(Duration::from_millis(60));
+    write(&dir, "src/a.ts", "export const a = 2;\n");
+    let stop_payload = serde_json::to_vec(&json!({ "session_id": "cx1", "cwd": dir })).unwrap();
+    let stopped = ratchet_hook::handle_with(HookEventName::Stop, &stop_payload, &codex_opts);
+    assert_eq!(stopped.exit_code, 0, "{stopped:?}");
+    assert!(stopped.stderr.is_empty());
+    let sv: Value = serde_json::from_str(&stopped.stdout).unwrap();
+    assert_eq!(sv["decision"], "block");
+    assert!(sv["reason"].as_str().unwrap().contains("pnpm test"), "{sv}");
+
+    let post_pass = serde_json::to_vec(&json!({
+        "session_id": "cx1",
+        "cwd": dir,
+        "tool_name": "Bash",
+        "tool_input": { "command": "pnpm test" },
+        "tool_response": { "stdout": "ok", "exit_code": 0 }
+    }))
+    .unwrap();
+    assert_eq!(
+        ratchet_hook::handle_with(HookEventName::PostToolUse, &post_pass, &codex_opts),
+        HookOutput::silent()
+    );
+    assert_eq!(
+        ratchet_hook::handle_with(HookEventName::Stop, &stop_payload, &codex_opts),
+        HookOutput::silent()
+    );
+
+    // Stale stamp auto-resyncs `.codex/hooks.json` on SessionStart.
+    let stale_opts = ratchet_hook::Options {
+        stamp: Some("0000000000000000".to_owned()),
+        harness: ratchet_hook::Harness::Codex,
+        ..Default::default()
+    };
+    let start_stale = serde_json::to_vec(&json!({ "session_id": "cx-stale", "cwd": dir })).unwrap();
+    let stale_out = ratchet_hook::handle_with(HookEventName::SessionStart, &start_stale, &stale_opts);
+    assert_eq!(stale_out.exit_code, 0);
+    let stv: Value = serde_json::from_str(&stale_out.stdout).unwrap();
+    assert!(stv["systemMessage"].as_str().unwrap().contains("hooks updated"), "{stv}");
+
+    // Real process invocation check for `--harness codex`.
+    let proc_state = scratch("codex-proc-state");
+    let out = run_entry(&["PreToolUse", "--harness", "codex"], &deny_payload, &[], &proc_state);
+    assert_eq!(out.code, Some(0));
+    let pv: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(pv["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    // Remove restores original user hooks.
+    assert!(ratchet_io::codex::remove_in(&dir, &state).unwrap());
+    assert_eq!(std::fs::read_to_string(dir.join(ratchet_io::codex::HOOKS_PATH)).unwrap(), user_hooks);
+}
+
+#[test]
+fn cursor_harness_end_to_end_deny_warn_allow_stop_and_resync() {
+    let dir = repo("cursor-e2e", &ENFORCE);
+    let cursor_opts = ratchet_hook::Options { harness: ratchet_hook::Harness::Cursor, ..Default::default() };
+
+    // Sync & remove round-trip preserves existing user hooks.
+    let plan = ratchet_io::plan::load_plan(&dir).unwrap().unwrap().plan;
+    let user_hooks = "{\n  \"version\": 1,\n  \"hooks\": {\n    \"beforeShellExecution\": [\n      {\"command\": \"echo user-cursor\", \"timeout\": 3}\n    ]\n  }\n}";
+    write(&dir, ratchet_io::cursor::HOOKS_PATH, user_hooks);
+    let state = state_of(&dir);
+    let sync_rep = ratchet_io::cursor::sync_in(&dir, &plan, Path::new("/abs/ratchet"), &state).unwrap();
+    assert!(sync_rep.changed && sync_rep.handlers == 6, "{sync_rep:?}");
+    assert!(ratchet_io::cursor::detect(&dir));
+    assert_eq!(ratchet_io::cursor::stamp(&dir).unwrap().as_deref(), Some(sync_rep.stamp.as_str()));
+
+    // Verify synced `.cursor/hooks.json` registers `preToolUse` matcher, `sessionStart`,
+    // `postToolUse`, and `postToolUseFailure`.
+    let hooks_doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join(ratchet_io::cursor::HOOKS_PATH)).unwrap()).unwrap();
+    assert!(hooks_doc["hooks"]["sessionStart"].is_array());
+    assert!(hooks_doc["hooks"]["postToolUse"].is_array());
+    assert!(hooks_doc["hooks"]["postToolUseFailure"].is_array());
+    assert_eq!(hooks_doc["hooks"]["preToolUse"][0]["matcher"], ratchet_io::cursor::WRITE_MATCHER);
+
+    // beforeShellExecution Deny -> {"permission":"deny","user_message":"...","agent_message":"..."}
+    let deny_shell = serde_json::to_vec(&json!({
+        "command": "npm install zod",
+        "cwd": dir,
+        "conversation_id": "cur1"
+    }))
+    .unwrap();
+    let denied = ratchet_hook::handle_event("beforeShellExecution", &deny_shell, &cursor_opts);
+    assert_eq!(denied.exit_code, 0, "{denied:?}");
+    let dv: Value = serde_json::from_str(&denied.stdout).unwrap();
+    assert_eq!(dv["permission"], "deny");
+    assert!(dv["user_message"].as_str().unwrap().contains("pnpm"), "{dv}");
+    assert_eq!(dv["user_message"], dv["agent_message"]);
+
+    // beforeShellExecution Warn -> {"permission":"allow","user_message":"..."} (native warn!)
+    let warn_shell = serde_json::to_vec(&json!({
+        "command": "yarn add zod",
+        "cwd": dir,
+        "conversation_id": "cur1"
+    }))
+    .unwrap();
+    let warned = ratchet_hook::handle_event("beforeShellExecution", &warn_shell, &cursor_opts);
+    assert_eq!(warned.exit_code, 0, "{warned:?}");
+    let wv: Value = serde_json::from_str(&warned.stdout).unwrap();
+    assert_eq!(wv["permission"], "allow");
+    assert!(wv["user_message"].as_str().unwrap().contains("[no-yarn]"), "{wv}");
+
+    // beforeShellExecution Allow -> {"permission":"allow"}
+    let allow_shell = serde_json::to_vec(&json!({
+        "command": "pnpm install zod",
+        "cwd": dir,
+        "conversation_id": "cur1"
+    }))
+    .unwrap();
+    let allowed = ratchet_hook::handle_event("beforeShellExecution", &allow_shell, &cursor_opts);
+    assert_eq!(allowed.exit_code, 0);
+    assert_eq!(serde_json::from_str::<Value>(&allowed.stdout).unwrap(), json!({ "permission": "allow" }));
+
+    // preToolUse Write Deny on .env
+    let deny_write = serde_json::to_vec(&json!({
+        "tool_name": "Write",
+        "tool_input": { "file_path": dir.join(".env.local") },
+        "file_path": dir.join(".env.local"),
+        "cwd": dir,
+        "conversation_id": "cur1"
+    }))
+    .unwrap();
+    let wd = ratchet_hook::handle_event("preToolUse", &deny_write, &cursor_opts);
+    assert_eq!(wd.exit_code, 0);
+    let wdv: Value = serde_json::from_str(&wd.stdout).unwrap();
+    assert_eq!(wdv["permission"], "deny");
+    assert!(wdv["agent_message"].as_str().unwrap().contains(".env.local"));
+
+    // sessionStart + dirty edit -> stop emits `{"followup_message":...}` (no `permission`).
+    let start_payload = serde_json::to_vec(&json!({ "cwd": dir, "conversation_id": "cur2" })).unwrap();
+    assert_eq!(
+        ratchet_hook::handle_event("sessionStart", &start_payload, &cursor_opts),
+        HookOutput::silent()
+    );
+    std::thread::sleep(Duration::from_millis(60));
+    write(&dir, "src/a.ts", "export const a = 3;\n");
+    let stop_payload = serde_json::to_vec(&json!({ "cwd": dir, "conversation_id": "cur2" })).unwrap();
+    let stopped = ratchet_hook::handle_event("stop", &stop_payload, &cursor_opts);
+    assert_eq!(stopped.exit_code, 0);
+    let sv: Value = serde_json::from_str(&stopped.stdout).unwrap();
+    assert!(sv.get("permission").is_none(), "stop must not emit permission: {sv}");
+    assert!(sv["followup_message"].as_str().unwrap().contains("pnpm test"), "{sv}");
+
+    // `afterShellExecution` WITHOUT `exit_code` must NOT record passing freshness evidence.
+    let after_no_exit = serde_json::to_vec(&json!({
+        "command": "pnpm test",
+        "output": "maybe passed",
+        "cwd": dir,
+        "conversation_id": "cur2"
+    }))
+    .unwrap();
+    assert_eq!(
+        ratchet_hook::handle_event("afterShellExecution", &after_no_exit, &cursor_opts),
+        HookOutput::silent()
+    );
+    assert!(
+        state::load_session(&state, "cur2").unwrap().evidence.is_empty(),
+        "afterShellExecution without exit_code must not record evidence"
+    );
+
+    // `postToolUse` for `Shell` records passing evidence -> `stop` emits `{}`.
+    let post_shell = serde_json::to_vec(&json!({
+        "tool_name": "Shell",
+        "tool_input": { "command": "pnpm test" },
+        "tool_output": "all passed",
+        "cwd": dir,
+        "conversation_id": "cur2"
+    }))
+    .unwrap();
+    assert_eq!(
+        ratchet_hook::handle_event("postToolUse", &post_shell, &cursor_opts),
+        HookOutput::silent()
+    );
+    let stop_ok = ratchet_hook::handle_event("stop", &stop_payload, &cursor_opts);
+    assert_eq!(serde_json::from_str::<Value>(&stop_ok.stdout).unwrap(), json!({}));
+
+    // Stale stamp auto-resyncs `.cursor/hooks.json` on Stop (revert `src/a.ts`
+    // first so the new session never races against `MTIME_SLACK_MS`).
+    git(&dir, &["checkout", "--", "src/a.ts"]);
+    let stale_opts = ratchet_hook::Options {
+        stamp: Some("0000000000000000".to_owned()),
+        harness: ratchet_hook::Harness::Cursor,
+        ..Default::default()
+    };
+    let stop_stale = serde_json::to_vec(&json!({ "cwd": dir, "conversation_id": "cur-stale" })).unwrap();
+    let stale_out = ratchet_hook::handle_event("stop", &stop_stale, &stale_opts);
+    assert_eq!(stale_out.exit_code, 0);
+    let stv: Value = serde_json::from_str(&stale_out.stdout).unwrap();
+    assert!(stv.get("permission").is_none(), "stop must not emit permission: {stv}");
+    assert!(stv["user_message"].as_str().unwrap().contains("hooks updated"), "{stv}");
+
+    // Real process invocation check for `--harness cursor`.
+    let proc_state = scratch("cursor-proc-state");
+    let out = run_entry(&["beforeShellExecution", "--harness", "cursor"], &warn_shell, &[], &proc_state);
+    assert_eq!(out.code, Some(0));
+    let pv: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(pv["permission"], "allow");
+    assert!(pv["user_message"].as_str().unwrap().contains("[no-yarn]"), "{pv}");
+
+    // Remove restores original user hooks.
+    assert!(ratchet_io::cursor::remove_in(&dir, &state).unwrap());
+    assert_eq!(std::fs::read_to_string(dir.join(ratchet_io::cursor::HOOKS_PATH)).unwrap(), user_hooks);
+}
+
+#[test]
+fn gemini_harness_end_to_end_sync_deny_warn_allow_stop_and_remove() {
+    let dir = repo("gemini-e2e", &ENFORCE);
+    let opts = ratchet_hook::Options { harness: ratchet_hook::Harness::Gemini, ..Default::default() };
+
+    let plan = ratchet_io::plan::load_plan(&dir).unwrap().unwrap().plan;
+    let user_settings = "{\n  \"theme\": \"dark\",\n  \"hooks\": {\n    \"BeforeTool\": [\n      {\"matcher\": \"read_file\", \"hooks\": [{\"name\": \"user-hook\", \"type\": \"command\", \"command\": \"echo hi\"}]}\n    ]\n  }\n}";
+    write(&dir, ratchet_io::gemini::HOOKS_PATH, user_settings);
+    let state = state_of(&dir);
+    let sync_rep = ratchet_io::gemini::sync_in(&dir, &plan, Path::new("/abs/ratchet"), &state).unwrap();
+    assert!(sync_rep.changed && sync_rep.handlers >= 4, "{sync_rep:?}");
+    assert!(ratchet_io::gemini::detect(&dir));
+    assert_eq!(ratchet_io::gemini::stamp(&dir).unwrap().as_deref(), Some(sync_rep.stamp.as_str()));
+
+    // SessionStart -> exit 0 + `{}`.
+    let start_payload = serde_json::to_vec(&json!({ "session_id": "gm1", "cwd": dir })).unwrap();
+    let st = ratchet_hook::handle_event("SessionStart", &start_payload, &opts);
+    assert_eq!(st.exit_code, 0);
+    assert_eq!(serde_json::from_str::<Value>(&st.stdout).unwrap(), json!({}));
+
+    // BeforeTool Deny (run_shell_command).
+    let deny_shell = serde_json::to_vec(&json!({
+        "session_id": "gm1",
+        "cwd": dir,
+        "tool_name": "run_shell_command",
+        "tool_input": { "command": "npm install zod" }
+    }))
+    .unwrap();
+    let denied = ratchet_hook::handle_event("BeforeTool", &deny_shell, &opts);
+    assert_eq!(denied.exit_code, 0, "{denied:?}");
+    let dv: Value = serde_json::from_str(&denied.stdout).unwrap();
+    assert_eq!(dv["decision"], "deny");
+    assert!(dv["reason"].as_str().unwrap().contains("pnpm"), "{dv}");
+
+    // BeforeTool Write Deny (write_file on `.env`).
+    let deny_write = serde_json::to_vec(&json!({
+        "session_id": "gm1",
+        "cwd": dir,
+        "tool_name": "write_file",
+        "tool_input": { "file_path": dir.join(".env") }
+    }))
+    .unwrap();
+    let wd = ratchet_hook::handle_event("BeforeTool", &deny_write, &opts);
+    assert_eq!(wd.exit_code, 0);
+    let wdv: Value = serde_json::from_str(&wd.stdout).unwrap();
+    assert_eq!(wdv["decision"], "deny");
+    assert!(wdv["reason"].as_str().unwrap().contains(".env"), "{wdv}");
+
+    // BeforeTool Warn (yarn).
+    let warn_shell = serde_json::to_vec(&json!({
+        "session_id": "gm1",
+        "cwd": dir,
+        "tool_name": "run_shell_command",
+        "tool_input": { "command": "yarn add zod" }
+    }))
+    .unwrap();
+    let warned = ratchet_hook::handle_event("BeforeTool", &warn_shell, &opts);
+    assert_eq!(warned.exit_code, 0);
+    let wv: Value = serde_json::from_str(&warned.stdout).unwrap();
+    assert_eq!(wv["decision"], "allow");
+    assert!(wv["systemMessage"].as_str().unwrap().contains("[no-yarn]"), "{wv}");
+
+    // BeforeTool Allow (pnpm).
+    let allow_shell = serde_json::to_vec(&json!({
+        "session_id": "gm1",
+        "cwd": dir,
+        "tool_name": "run_shell_command",
+        "tool_input": { "command": "pnpm install zod" }
+    }))
+    .unwrap();
+    let allowed = ratchet_hook::handle_event("BeforeTool", &allow_shell, &opts);
+    assert_eq!(allowed.exit_code, 0);
+    assert_eq!(serde_json::from_str::<Value>(&allowed.stdout).unwrap(), json!({}));
+
+    // AfterAgent blocks on stale edit, then allows after AfterTool passing `pnpm test`.
+    std::thread::sleep(Duration::from_millis(60));
+    write(&dir, "src/a.ts", "export const a = 10;\n");
+    let after_agent = serde_json::to_vec(&json!({ "session_id": "gm1", "cwd": dir })).unwrap();
+    let blocked = ratchet_hook::handle_event("AfterAgent", &after_agent, &opts);
+    assert_eq!(blocked.exit_code, 0);
+    let bv: Value = serde_json::from_str(&blocked.stdout).unwrap();
+    assert_eq!(bv["decision"], "deny");
+    assert!(bv["reason"].as_str().unwrap().contains("pnpm test"), "{bv}");
+
+    let after_tool = serde_json::to_vec(&json!({
+        "session_id": "gm1",
+        "cwd": dir,
+        "tool_name": "run_shell_command",
+        "tool_input": { "command": "pnpm test" },
+        "tool_response": { "stdout": "ok" }
+    }))
+    .unwrap();
+    let at = ratchet_hook::handle_event("AfterTool", &after_tool, &opts);
+    assert_eq!(at.exit_code, 0);
+    assert_eq!(serde_json::from_str::<Value>(&at.stdout).unwrap(), json!({}));
+
+    let ok_stop = ratchet_hook::handle_event("AfterAgent", &after_agent, &opts);
+    assert_eq!(serde_json::from_str::<Value>(&ok_stop.stdout).unwrap(), json!({}));
+
+    // Real process invocation check for `--harness gemini-cli` alias.
+    let proc_state = scratch("gemini-proc-state");
+    let out = run_entry(&["BeforeTool", "--harness", "gemini-cli"], &deny_shell, &[], &proc_state);
+    assert_eq!(out.code, Some(0));
+    let pv: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(pv["decision"], "deny");
+
+    // Remove restores original user settings.
+    assert!(ratchet_io::gemini::remove_in(&dir, &state).unwrap());
+    assert_eq!(std::fs::read_to_string(dir.join(ratchet_io::gemini::HOOKS_PATH)).unwrap(), user_settings);
+}
+
+#[test]
+fn amp_harness_end_to_end_sync_deny_warn_allow_stop_and_remove() {
+    let dir = repo("amp-e2e", &ENFORCE);
+    let opts = ratchet_hook::Options { harness: ratchet_hook::Harness::Amp, ..Default::default() };
+
+    let plan = ratchet_io::plan::load_plan(&dir).unwrap().unwrap().plan;
+    let state = state_of(&dir);
+    let sync_rep = ratchet_io::amp::sync_in(&dir, &plan, Path::new("/abs/ratchet"), &state).unwrap();
+    assert!(sync_rep.changed && sync_rep.handlers >= 4, "{sync_rep:?}");
+    assert!(ratchet_io::amp::detect(&dir));
+    assert_eq!(ratchet_io::amp::stamp(&dir).unwrap().as_deref(), Some(sync_rep.stamp.as_str()));
+
+    // session.start -> `{}`.
+    let start_payload = serde_json::to_vec(&json!({ "thread": { "id": "amp1" }, "cwd": dir })).unwrap();
+    let st = ratchet_hook::handle_event("session.start", &start_payload, &opts);
+    assert_eq!(st.exit_code, 0);
+    assert_eq!(serde_json::from_str::<Value>(&st.stdout).unwrap(), json!({}));
+
+    // tool.call Deny (`shell_command` npm).
+    let deny_shell = serde_json::to_vec(&json!({
+        "thread": { "id": "amp1" },
+        "toolUseID": "u1",
+        "tool": "shell_command",
+        "input": { "command": "npm install zod" },
+        "cwd": dir
+    }))
+    .unwrap();
+    let denied = ratchet_hook::handle_event("tool.call", &deny_shell, &opts);
+    assert_eq!(denied.exit_code, 0);
+    let dv: Value = serde_json::from_str(&denied.stdout).unwrap();
+    assert_eq!(dv["action"], "reject-and-continue");
+    assert!(dv["message"].as_str().unwrap().contains("pnpm"), "{dv}");
+
+    // tool.call Write Deny (`edit_file` `.env`).
+    let deny_write = serde_json::to_vec(&json!({
+        "thread": { "id": "amp1" },
+        "tool": "edit_file",
+        "input": { "path": dir.join(".env") },
+        "cwd": dir
+    }))
+    .unwrap();
+    let wd = ratchet_hook::handle_event("tool.call", &deny_write, &opts);
+    assert_eq!(wd.exit_code, 0);
+    let wdv: Value = serde_json::from_str(&wd.stdout).unwrap();
+    assert_eq!(wdv["action"], "reject-and-continue");
+    assert!(wdv["message"].as_str().unwrap().contains(".env"), "{wdv}");
+
+    // tool.call Warn (yarn).
+    let warn_shell = serde_json::to_vec(&json!({
+        "thread": { "id": "amp1" },
+        "tool": "shell_command",
+        "input": { "command": "yarn add zod" },
+        "cwd": dir
+    }))
+    .unwrap();
+    let warned = ratchet_hook::handle_event("tool.call", &warn_shell, &opts);
+    assert_eq!(warned.exit_code, 0);
+    let wv: Value = serde_json::from_str(&warned.stdout).unwrap();
+    assert_eq!(wv["action"], "allow");
+    assert!(wv["systemMessage"].as_str().unwrap().contains("[no-yarn]"), "{wv}");
+
+    // tool.call Allow (pnpm).
+    let allow_shell = serde_json::to_vec(&json!({
+        "thread": { "id": "amp1" },
+        "tool": "shell_command",
+        "input": { "command": "pnpm install zod" },
+        "cwd": dir
+    }))
+    .unwrap();
+    let allowed = ratchet_hook::handle_event("tool.call", &allow_shell, &opts);
+    assert_eq!(serde_json::from_str::<Value>(&allowed.stdout).unwrap(), json!({ "action": "allow" }));
+
+    // agent.end blocks when `status == "done"` on stale edit, short-circuits on `"cancelled"`,
+    // and allows after passing `tool.result`.
+    std::thread::sleep(Duration::from_millis(60));
+    write(&dir, "src/a.ts", "export const a = 11;\n");
+    let cancelled = serde_json::to_vec(&json!({ "thread": { "id": "amp1" }, "status": "cancelled", "cwd": dir })).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&ratchet_hook::handle_event("agent.end", &cancelled, &opts).stdout).unwrap(),
+        json!({})
+    );
+    let done = serde_json::to_vec(&json!({ "thread": { "id": "amp1" }, "status": "done", "cwd": dir })).unwrap();
+    let blocked = ratchet_hook::handle_event("agent.end", &done, &opts);
+    let bv: Value = serde_json::from_str(&blocked.stdout).unwrap();
+    assert_eq!(bv["action"], "continue");
+    assert!(bv["userMessage"].as_str().unwrap().contains("pnpm test"), "{bv}");
+
+    let tool_res = serde_json::to_vec(&json!({
+        "thread": { "id": "amp1" },
+        "tool": "shell_command",
+        "input": { "command": "pnpm test" },
+        "exitCode": 0,
+        "cwd": dir
+    }))
+    .unwrap();
+    ratchet_hook::handle_event("tool.result", &tool_res, &opts);
+    let ok_end = ratchet_hook::handle_event("agent.end", &done, &opts);
+    assert_eq!(serde_json::from_str::<Value>(&ok_end.stdout).unwrap(), json!({}));
+
+    // Real process invocation check for `--harness amp`.
+    let proc_state = scratch("amp-proc-state");
+    let out = run_entry(&["tool.call", "--harness", "amp"], &deny_shell, &[], &proc_state);
+    assert_eq!(out.code, Some(0));
+    let pv: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(pv["action"], "reject-and-continue");
+
+    // Remove deletes generated plugin file.
+    assert!(ratchet_io::amp::remove_in(&dir, &state).unwrap());
+    assert!(!dir.join(ratchet_io::amp::HOOKS_PATH).exists());
+}
+
+#[test]
+fn copilot_harness_end_to_end_sync_deny_warn_allow_stop_and_remove() {
+    let dir = repo("copilot-e2e", &ENFORCE);
+    let opts = ratchet_hook::Options { harness: ratchet_hook::Harness::Copilot, ..Default::default() };
+
+    let plan = ratchet_io::plan::load_plan(&dir).unwrap().unwrap().plan;
+    let user_hooks = "{\n  \"version\": 1,\n  \"hooks\": {\n    \"preToolUse\": [\n      {\"type\": \"command\", \"bash\": \"echo user-copilot\", \"timeoutSec\": 5}\n    ]\n  }\n}";
+    write(&dir, ratchet_io::copilot::HOOKS_PATH, user_hooks);
+    let state = state_of(&dir);
+    let sync_rep = ratchet_io::copilot::sync_in(&dir, &plan, Path::new("/abs/ratchet"), &state).unwrap();
+    assert!(sync_rep.changed && sync_rep.handlers >= 4, "{sync_rep:?}");
+    assert!(ratchet_io::copilot::detect(&dir));
+    assert_eq!(ratchet_io::copilot::stamp(&dir).unwrap().as_deref(), Some(sync_rep.stamp.as_str()));
+
+    // sessionStart -> silent exit 0.
+    let start_payload = serde_json::to_vec(&json!({ "sessionId": "cp1", "cwd": dir })).unwrap();
+    assert_eq!(ratchet_hook::handle_event("sessionStart", &start_payload, &opts), HookOutput::silent());
+
+    // preToolUse Deny with JSON-stringified `toolArgs` -> exit 0 + permissionDecision deny.
+    let deny_shell = serde_json::to_vec(&json!({
+        "sessionId": "cp1",
+        "cwd": dir,
+        "toolName": "bash",
+        "toolArgs": "{\"command\":\"npm install zod\"}"
+    }))
+    .unwrap();
+    let denied = ratchet_hook::handle_event("preToolUse", &deny_shell, &opts);
+    assert_eq!(denied.exit_code, 0, "{denied:?}");
+    assert!(denied.stderr.is_empty());
+    let dv: Value = serde_json::from_str(&denied.stdout).unwrap();
+    assert_eq!(dv["permissionDecision"], "deny");
+    assert!(dv["permissionDecisionReason"].as_str().unwrap().contains("pnpm"), "{dv}");
+
+    // preToolUse Write Deny with inline object `toolArgs`.
+    let deny_write = serde_json::to_vec(&json!({
+        "sessionId": "cp1",
+        "cwd": dir,
+        "toolName": "edit",
+        "toolArgs": { "path": dir.join(".env") }
+    }))
+    .unwrap();
+    let wd = ratchet_hook::handle_event("preToolUse", &deny_write, &opts);
+    assert_eq!(wd.exit_code, 0);
+    let wdv: Value = serde_json::from_str(&wd.stdout).unwrap();
+    assert_eq!(wdv["permissionDecision"], "deny");
+    assert!(wdv["permissionDecisionReason"].as_str().unwrap().contains(".env"), "{wdv}");
+
+    // preToolUse Warn (yarn).
+    let warn_shell = serde_json::to_vec(&json!({
+        "sessionId": "cp1",
+        "cwd": dir,
+        "toolName": "bash",
+        "toolArgs": { "command": "yarn add zod" }
+    }))
+    .unwrap();
+    let warned = ratchet_hook::handle_event("preToolUse", &warn_shell, &opts);
+    assert_eq!(warned.exit_code, 0);
+    let wv: Value = serde_json::from_str(&warned.stdout).unwrap();
+    assert!(wv["systemMessage"].as_str().unwrap().contains("[no-yarn]"), "{wv}");
+
+    // preToolUse Allow (pnpm) -> exit 0 silent.
+    let allow_shell = serde_json::to_vec(&json!({
+        "sessionId": "cp1",
+        "cwd": dir,
+        "toolName": "bash",
+        "toolArgs": { "command": "pnpm install zod" }
+    }))
+    .unwrap();
+    assert_eq!(ratchet_hook::handle_event("preToolUse", &allow_shell, &opts), HookOutput::silent());
+
+    // agentStop Block -> exit 0 + `{"decision":"block","reason":...}`, then allows after postToolUse.
+    std::thread::sleep(Duration::from_millis(60));
+    write(&dir, "src/a.ts", "export const a = 12;\n");
+    let stop_payload = serde_json::to_vec(&json!({ "sessionId": "cp1", "cwd": dir })).unwrap();
+    let blocked = ratchet_hook::handle_event("agentStop", &stop_payload, &opts);
+    assert_eq!(blocked.exit_code, 0);
+    let bv: Value = serde_json::from_str(&blocked.stdout).unwrap();
+    assert_eq!(bv["decision"], "block");
+    assert!(bv["reason"].as_str().unwrap().contains("pnpm test"), "{bv}");
+
+    let post_pass = serde_json::to_vec(&json!({
+        "sessionId": "cp1",
+        "cwd": dir,
+        "toolName": "bash",
+        "toolArgs": "{\"command\":\"pnpm test\"}",
+        "toolResult": { "resultType": "success", "textResultForLlm": "ok" }
+    }))
+    .unwrap();
+    assert_eq!(ratchet_hook::handle_event("postToolUse", &post_pass, &opts), HookOutput::silent());
+    assert_eq!(ratchet_hook::handle_event("agentStop", &stop_payload, &opts), HookOutput::silent());
+
+    // Real process invocation check for `--harness copilot` (deny AND fail-open MUST exit 0!).
+    let proc_state = scratch("copilot-proc-state");
+    let out = run_entry(&["preToolUse", "--harness", "copilot"], &deny_shell, &[], &proc_state);
+    assert_eq!(out.code, Some(0));
+    let pv: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(pv["permissionDecision"], "deny");
+
+    let bad = run_entry(&["preToolUse", "--harness", "github-copilot"], b"{not valid json", &[], &proc_state);
+    assert_eq!(bad.code, Some(0), "Copilot fail-open MUST exit 0");
+
+    // Remove restores original user hooks.
+    assert!(ratchet_io::copilot::remove_in(&dir, &state).unwrap());
+    assert_eq!(std::fs::read_to_string(dir.join(ratchet_io::copilot::HOOKS_PATH)).unwrap(), user_hooks);
+}
+
+#[test]
+fn opencode_harness_end_to_end_sync_deny_warn_allow_and_remove() {
+    let dir = repo("opencode-e2e", &ENFORCE);
+    let opts = ratchet_hook::Options { harness: ratchet_hook::Harness::OpenCode, ..Default::default() };
+
+    let plan = ratchet_io::plan::load_plan(&dir).unwrap().unwrap().plan;
+    let state = state_of(&dir);
+    let sync_rep = ratchet_io::opencode::sync_in(&dir, &plan, Path::new("/abs/ratchet"), &state).unwrap();
+    assert!(sync_rep.changed && sync_rep.handlers >= 2, "{sync_rep:?}");
+    assert!(ratchet_io::opencode::detect(&dir));
+    assert_eq!(ratchet_io::opencode::stamp(&dir).unwrap().as_deref(), Some(sync_rep.stamp.as_str()));
+
+    // session.created -> `{}`.
+    let start_payload = serde_json::to_vec(&json!({ "sessionID": "oc1", "cwd": dir })).unwrap();
+    let st = ratchet_hook::handle_event("session.created", &start_payload, &opts);
+    assert_eq!(st.exit_code, 0);
+    assert_eq!(serde_json::from_str::<Value>(&st.stdout).unwrap(), json!({}));
+
+    // tool.execute.before Deny (bash npm).
+    let deny_shell = serde_json::to_vec(&json!({
+        "sessionID": "oc1",
+        "callID": "c1",
+        "cwd": dir,
+        "tool": "bash",
+        "args": { "command": "npm install zod" }
+    }))
+    .unwrap();
+    let denied = ratchet_hook::handle_event("tool.execute.before", &deny_shell, &opts);
+    assert_eq!(denied.exit_code, 0);
+    let dv: Value = serde_json::from_str(&denied.stdout).unwrap();
+    assert_eq!(dv["decision"], "deny");
+    assert!(dv["reason"].as_str().unwrap().contains("pnpm"), "{dv}");
+
+    // tool.execute.before Write Deny (`write` with `filePath`).
+    let deny_write = serde_json::to_vec(&json!({
+        "sessionID": "oc1",
+        "cwd": dir,
+        "tool": "write",
+        "args": { "filePath": dir.join(".env") }
+    }))
+    .unwrap();
+    let wd = ratchet_hook::handle_event("tool.execute.before", &deny_write, &opts);
+    let wdv: Value = serde_json::from_str(&wd.stdout).unwrap();
+    assert_eq!(wdv["decision"], "deny");
+    assert!(wdv["reason"].as_str().unwrap().contains(".env"), "{wdv}");
+
+    // tool.execute.before Warn (yarn).
+    let warn_shell = serde_json::to_vec(&json!({
+        "sessionID": "oc1",
+        "cwd": dir,
+        "tool": "bash",
+        "args": { "command": "yarn add zod" }
+    }))
+    .unwrap();
+    let warned = ratchet_hook::handle_event("tool.execute.before", &warn_shell, &opts);
+    let wv: Value = serde_json::from_str(&warned.stdout).unwrap();
+    assert_eq!(wv["decision"], "allow");
+    assert!(wv["systemMessage"].as_str().unwrap().contains("[no-yarn]"), "{wv}");
+
+    // tool.execute.before Allow (pnpm).
+    let allow_shell = serde_json::to_vec(&json!({
+        "sessionID": "oc1",
+        "cwd": dir,
+        "tool": "bash",
+        "args": { "command": "pnpm install zod" }
+    }))
+    .unwrap();
+    let allowed = ratchet_hook::handle_event("tool.execute.before", &allow_shell, &opts);
+    assert_eq!(serde_json::from_str::<Value>(&allowed.stdout).unwrap(), json!({ "decision": "allow" }));
+
+    // tool.execute.after records passing freshness evidence.
+    std::thread::sleep(Duration::from_millis(60));
+    write(&dir, "src/a.ts", "export const a = 13;\n");
+    let after_pass = serde_json::to_vec(&json!({
+        "sessionID": "oc1",
+        "cwd": dir,
+        "tool": "bash",
+        "args": { "command": "pnpm test" },
+        "output": "ok",
+        "metadata": { "exitCode": 0 }
+    }))
+    .unwrap();
+    let after = ratchet_hook::handle_event("tool.execute.after", &after_pass, &opts);
+    assert_eq!(serde_json::from_str::<Value>(&after.stdout).unwrap(), json!({}));
+    assert_eq!(state::load_session(&state, "oc1").unwrap().evidence.len(), 1);
+
+    // Real process invocation check for `--harness opencode`.
+    let proc_state = scratch("opencode-proc-state");
+    let out = run_entry(&["tool.execute.before", "--harness", "opencode"], &deny_shell, &[], &proc_state);
+    assert_eq!(out.code, Some(0));
+    let pv: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(pv["decision"], "deny");
+
+    // Remove deletes generated plugin file.
+    assert!(ratchet_io::opencode::remove_in(&dir, &state).unwrap());
+    assert!(!dir.join(ratchet_io::opencode::HOOKS_PATH).exists());
+}
+
+#[test]
+fn windsurf_harness_end_to_end_sync_deny_warn_allow_and_remove() {
+    let dir = repo("windsurf-e2e", &ENFORCE);
+    let opts = ratchet_hook::Options { harness: ratchet_hook::Harness::Windsurf, ..Default::default() };
+
+    let plan = ratchet_io::plan::load_plan(&dir).unwrap().unwrap().plan;
+    let user_hooks = "{\n  \"hooks\": {\n    \"pre_run_command\": [\n      {\"command\": \"echo user-windsurf\", \"show_output\": true}\n    ]\n  }\n}";
+    write(&dir, ratchet_io::windsurf::HOOKS_PATH, user_hooks);
+    let state = state_of(&dir);
+    let sync_rep = ratchet_io::windsurf::sync_in(&dir, &plan, Path::new("/abs/ratchet"), &state).unwrap();
+    assert!(sync_rep.changed && sync_rep.handlers >= 3, "{sync_rep:?}");
+    assert!(ratchet_io::windsurf::detect(&dir));
+    assert_eq!(ratchet_io::windsurf::stamp(&dir).unwrap().as_deref(), Some(sync_rep.stamp.as_str()));
+
+    // pre_run_command Deny -> exit 2 + reason on stderr, empty stdout.
+    let deny_cmd = serde_json::to_vec(&json!({
+        "agent_action_name": "pre_run_command",
+        "trajectory_id": "ws1",
+        "execution_id": "e1",
+        "tool_info": { "command_line": "npm install zod", "cwd": dir }
+    }))
+    .unwrap();
+    let denied = ratchet_hook::handle_event("pre_run_command", &deny_cmd, &opts);
+    assert_eq!(denied.exit_code, 2, "{denied:?}");
+    assert!(denied.stdout.is_empty());
+    assert!(denied.stderr.contains("pnpm"), "{}", denied.stderr);
+
+    // pre_write_code Deny on `.env` -> exit 2 + stderr.
+    let deny_write = serde_json::to_vec(&json!({
+        "agent_action_name": "pre_write_code",
+        "trajectory_id": "ws1",
+        "tool_info": { "file_path": dir.join(".env"), "cwd": dir, "edits": [] }
+    }))
+    .unwrap();
+    let wd = ratchet_hook::handle_event("pre_write_code", &deny_write, &opts);
+    assert_eq!(wd.exit_code, 2, "{wd:?}");
+    assert!(wd.stderr.contains(".env"), "{}", wd.stderr);
+
+    // pre_run_command Warn (yarn) -> exit 0 + warning on stdout.
+    let warn_cmd = serde_json::to_vec(&json!({
+        "agent_action_name": "pre_run_command",
+        "trajectory_id": "ws1",
+        "tool_info": { "command_line": "yarn add zod", "cwd": dir }
+    }))
+    .unwrap();
+    let warned = ratchet_hook::handle_event("pre_run_command", &warn_cmd, &opts);
+    assert_eq!(warned.exit_code, 0, "{warned:?}");
+    assert!(warned.stdout.contains("[no-yarn]"), "{}", warned.stdout);
+
+    // pre_run_command Allow (pnpm) -> exit 0 silent.
+    let allow_cmd = serde_json::to_vec(&json!({
+        "agent_action_name": "pre_run_command",
+        "trajectory_id": "ws1",
+        "tool_info": { "command_line": "pnpm install zod", "cwd": dir }
+    }))
+    .unwrap();
+    assert_eq!(ratchet_hook::handle_event("pre_run_command", &allow_cmd, &opts), HookOutput::silent());
+
+    // post_run_command records freshness evidence; post_cascade_response is observational (exit 0).
+    let post_cmd = serde_json::to_vec(&json!({
+        "agent_action_name": "post_run_command",
+        "trajectory_id": "ws1",
+        "tool_info": { "command_line": "pnpm test", "cwd": dir, "exit_code": 0, "output": "ok" }
+    }))
+    .unwrap();
+    assert_eq!(ratchet_hook::handle_event("post_run_command", &post_cmd, &opts), HookOutput::silent());
+    assert_eq!(state::load_session(&state, "ws1").unwrap().evidence.len(), 1);
+
+    let stop_obs = serde_json::to_vec(&json!({
+        "agent_action_name": "post_cascade_response",
+        "trajectory_id": "ws1",
+        "cwd": dir
+    }))
+    .unwrap();
+    assert_eq!(ratchet_hook::handle_event("post_cascade_response", &stop_obs, &opts).exit_code, 0);
+
+    // Real process invocation check for `--harness windsurf` (deny MUST exit 2 + stderr).
+    let proc_state = scratch("windsurf-proc-state");
+    let out = run_entry(&["pre_run_command", "--harness", "windsurf"], &deny_cmd, &[], &proc_state);
+    assert_eq!(out.code, Some(2));
+    assert!(out.stderr.contains("pnpm"), "{}", out.stderr);
+
+    // Remove restores original user hooks.
+    assert!(ratchet_io::windsurf::remove_in(&dir, &state).unwrap());
+    assert_eq!(std::fs::read_to_string(dir.join(ratchet_io::windsurf::HOOKS_PATH)).unwrap(), user_hooks);
+}
+
+#[test]
+fn post_tool_use_fast_path_skips_1mb_response_on_non_test_and_keeps_on_test() {
+    let dir = repo("post-fast-1mb", &ENFORCE);
+    // Warm plan.cache.json via SessionStart.
+    assert_eq!(start(&dir, "s1"), HookOutput::silent());
+    std::thread::sleep(Duration::from_millis(60));
+    write(&dir, "src/a.ts", "export const a = 42;\n");
+
+    // 1 MiB stdout on a non-test Bash command (`ls -la`): fast path skips
+    // `tool_response` zero-alloc and records no evidence.
+    let big_stdout = "x".repeat(1024 * 1024);
+    let non_test_payload = serde_json::to_vec(&json!({
+        "session_id": "s1",
+        "cwd": dir,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "ls -la" },
+        "tool_response": { "stdout": big_stdout, "stderr": "", "interrupted": false }
+    }))
+    .unwrap();
+    assert_eq!(
+        ratchet_hook::handle(HookEventName::PostToolUse, &non_test_payload, None),
+        HookOutput::silent()
+    );
+    assert!(
+        state::load_session(&state_of(&dir), "s1").unwrap().evidence.is_empty(),
+        "non-test command must not record freshness evidence"
+    );
+
+    // 1 MiB stdout on a masked test command (`pnpm test | tail -n 5`) with a
+    // failure summary at the end: `could_match_any_freshness_command` keeps
+    // `tool_response`, parses the tail, and records failed evidence.
+    let mut big_fail = "ok line\n".repeat(131_072);
+    big_fail.push_str("\nFAIL src/a.test.ts\nTests: 1 failed, 0 passed\n");
+    let masked_fail = serde_json::to_vec(&json!({
+        "session_id": "s1",
+        "cwd": dir,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "pnpm test | tail -n 5" },
+        "tool_response": { "stdout": big_fail, "stderr": "", "interrupted": false }
+    }))
+    .unwrap();
+    assert_eq!(
+        ratchet_hook::handle(HookEventName::PostToolUse, &masked_fail, None),
+        HookOutput::silent()
+    );
+    let evs = state::load_session(&state_of(&dir), "s1").unwrap().evidence;
+    assert_eq!(evs.len(), 1);
+    assert!(!evs[0].success, "masked failing 1 MiB test run must record failure");
+
+    // Cache-miss fallback: remove `plan.cache.json` and run a masked passing
+    // test command; must fall back cleanly, keep `tool_response`, and record pass.
+    let cache_path = state_of(&dir).join("plan.cache.json");
+    let _ = std::fs::remove_file(&cache_path);
+    let masked_pass = serde_json::to_vec(&json!({
+        "session_id": "s1",
+        "cwd": dir,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": { "command": "pnpm test | tail -n 5" },
+        "tool_response": { "stdout": "Test Files 1 passed (1)\nTests 3 passed (3)\n", "stderr": "", "interrupted": false }
+    }))
+    .unwrap();
+    assert_eq!(
+        ratchet_hook::handle(HookEventName::PostToolUse, &masked_pass, None),
+        HookOutput::silent()
+    );
+    let evs2 = state::load_session(&state_of(&dir), "s1").unwrap().evidence;
+    assert_eq!(evs2.len(), 2);
+    assert!(evs2[1].success, "cache-miss fallback must preserve tool_response and record pass");
+    assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+}

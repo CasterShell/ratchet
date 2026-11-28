@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ratchet-core",
+    "crates/ratchet-shell",
+    "crates/ratchet-syntax",
+    "crates/ratchet-io",
+    "crates/ratchet-hook",
+    "crates/ratchet-modeltest",
+    "crates/ratchet-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+ratchet-core = { path = "crates/ratchet-core" }
+ratchet-shell = { path = "crates/ratchet-shell" }
+ratchet-syntax = { path = "crates/ratchet-syntax" }
+ratchet-io = { path = "crates/ratchet-io" }
+ratchet-hook = { path = "crates/ratchet-hook" }
+ratchet-modeltest = { path = "crates/ratchet-modeltest" }
+serde = { version = "1", features = ["derive"] }
+# preserve_order: a rewritten settings file keeps the user's key order.
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+serde_yaml_ng = "0.10"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+globset = "0.4"
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+thiserror = "2"
+sha2 = "0.10"
+
+# Small and fast. `panic` stays "unwind": the hook entry relies on catch_unwind.
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "unwind"
+debug = false
+
+[profile.release.package.regex-automata]
+opt-level = 3
+
+[profile.release.package.ratchet-core]
+opt-level = 3
+
+[profile.release.package.ratchet-shell]
+opt-level = 3
+
+[profile.dev]
+debug = "line-tables-only"

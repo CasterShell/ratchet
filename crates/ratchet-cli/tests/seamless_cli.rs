@@ -1,0 +1,357 @@
+//! End-to-end CLI tests for seamless user integration upgrades:
+//! - P0 fixes: `status --json` quiet resync, `check --staged` empty plan (exit 0),
+//!   `--bin <PATH>` + ephemeral/differing binary warnings.
+//! - Inline ` ```rule ` blocks in `init --inline` and `add <pack> --inline`,
+//!   `init --dry-run`, `init --merge`, and fresh-repo starter-pack fallback.
+//! - Smart 3-tier harness auto-detection (Antigravity-only without `.claude/`).
+//! - `git-hook install/status/uninstall` + `init --git-hook` + `uninstall` cleanup.
+//! - `ci init [--print] [--force]` + `init --ci`.
+//! - `doctor --fix --json` and `lint --fix [--dry-run]`.
+//! - Shallow-repo note in `audit` / `init` and zero `pack:` quote warnings.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+struct Repo {
+    dir: PathBuf,
+    state: PathBuf,
+}
+
+struct Out {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl Repo {
+    fn new(name: &str) -> Repo {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let base = std::env::temp_dir().join(format!(
+            "ratchet-seamless-{name}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = Repo { dir: base.join("repo"), state: base.join("state") };
+        std::fs::create_dir_all(&repo.dir).unwrap();
+        repo.git(&["init", "-q", "-b", "main"]);
+        repo
+    }
+
+    fn write(&self, rel: &str, text: &str) {
+        let path = self.dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn read(&self, rel: &str) -> String {
+        std::fs::read_to_string(self.dir.join(rel)).unwrap()
+    }
+
+    fn git(&self, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn commit(&self, msg: &str) {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", msg]);
+    }
+
+    fn run(&self, args: &[&str]) -> Out {
+        let out = Command::new(env!("CARGO_BIN_EXE_ratchet"))
+            .args(args)
+            .current_dir(&self.dir)
+            .env("RATCHET_STATE_DIR", &self.state)
+            .env("RATCHET_BIN", env!("CARGO_BIN_EXE_ratchet"))
+            .env_remove("RATCHET")
+            .env_remove("GITHUB_ACTIONS")
+            .output()
+            .unwrap();
+        Out {
+            code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    }
+
+    fn ok(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert_eq!(out.code, 0, "ratchet {args:?}\nstdout: {}\nstderr: {}", out.stdout, out.stderr);
+        out.stdout
+    }
+
+    fn state_subdir(&self) -> PathBuf {
+        std::fs::read_dir(&self.state).unwrap().flatten().next().unwrap().path()
+    }
+}
+
+impl Drop for Repo {
+    fn drop(&mut self) {
+        if let Some(base) = self.dir.parent() {
+            let _ = std::fs::remove_dir_all(base);
+        }
+    }
+}
+
+#[test]
+fn status_json_quietly_resyncs_stale_hooks_and_emits_valid_json() {
+    let repo = Repo::new("status-json");
+    repo.write("CLAUDE.md", "# Rules\n\nAlways use pnpm. Never run npm.\n");
+    repo.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+    repo.commit("init");
+
+    repo.ok(&["init", "--yes"]);
+    // Corrupt the installed stamp in settings.local.json so hooks are stale.
+    let settings = repo.read(".claude/settings.local.json");
+    let old_stamp = settings
+        .split("\"--stamp\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .nth(1)
+        .unwrap()
+        .to_string();
+    repo.write(".claude/settings.local.json", &settings.replace(&old_stamp, "0000000000000000"));
+
+    let out = repo.run(&["status", "--json"]);
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    let parsed: serde_json::Value = serde_json::from_str(&out.stdout)
+        .unwrap_or_else(|e| panic!("status --json was not valid JSON ({e}):\n{}", out.stdout));
+    assert_eq!(parsed["version"], 1);
+    assert!(parsed["hooks"].as_str().unwrap().contains("in sync"), "{}", parsed["hooks"]);
+    assert!(!repo.read(".claude/settings.local.json").contains("0000000000000000"));
+}
+
+#[test]
+fn check_staged_with_no_rules_exits_zero() {
+    let repo = Repo::new("staged-empty");
+    repo.write("README.md", "# hello\n");
+    repo.commit("init");
+    repo.write("README.md", "# hello world\n");
+    repo.git(&["add", "README.md"]);
+
+    let text = repo.run(&["check", "--staged"]);
+    assert_eq!(text.code, 0, "stdout: {}\nstderr: {}", text.stdout, text.stderr);
+    assert!(text.stdout.contains("no rules; nothing to check"), "{}", text.stdout);
+
+    let json = repo.run(&["check", "--staged", "--json"]);
+    assert_eq!(json.code, 0, "stdout: {}\nstderr: {}", json.stdout, json.stderr);
+    let doc: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
+    assert_eq!(doc["mode"], "staged");
+    assert_eq!(doc["findings"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn init_inline_dry_run_merge_and_starter_pack_fallback() {
+    // 1. --dry-run writes nothing, --inline inserts ```rule blocks into CLAUDE.md, --merge adds new rules.
+    let repo = Repo::new("init-inline");
+    repo.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+    repo.write(
+        "CLAUDE.md",
+        "# Project\n\n## Tooling\nAlways use pnpm. Never run npm, npx or yarn.\n",
+    );
+    repo.commit("init");
+
+    let dry = repo.ok(&["init", "--dry-run"]);
+    assert!(dry.contains("Dry run: no files written."), "{dry}");
+    assert!(dry.contains("pnpm-only"), "{dry}");
+    assert!(!repo.dir.join(".ratchet").exists());
+    assert!(!repo.dir.join(".claude").exists());
+
+    let inline = repo.ok(&["init", "--inline", "--yes"]);
+    assert!(inline.contains("Inserted") && inline.contains("CLAUDE.md"), "{inline}");
+    assert!(!repo.dir.join(".ratchet/checks.yaml").exists(), "should not write checks.yaml when all rules fit inline");
+    let md = repo.read("CLAUDE.md");
+    assert!(md.contains("```rule\n"), "{md}");
+    assert!(md.contains("id: pnpm-only"), "{md}");
+    // Verify the generated inline blocks pass both `test` and `lint`.
+    repo.ok(&["test"]);
+    let lint = repo.ok(&["lint"]);
+    assert!(lint.contains("2 rules"), "{lint}");
+
+    // Add a new section to CLAUDE.md and run `init --merge --inline --yes`.
+    repo.write("CLAUDE.md", &format!("{md}\n## Git\nNever commit with --no-verify.\n"));
+    let merged = repo.ok(&["init", "--merge", "--inline", "--yes"]);
+    assert!(merged.contains("no-verify"), "{merged}");
+    assert!(!merged.contains("pnpm-only"), "already-configured rules must not be re-proposed:\n{merged}");
+    let md2 = repo.read("CLAUDE.md");
+    assert!(md2.contains("id: no-verify"), "{md2}");
+    repo.ok(&["test"]);
+
+    // 2. Fresh repo with NO prose triggers starter-pack fallback on `init --yes`.
+    let fresh = Repo::new("fresh-fallback");
+    fresh.write("Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
+    fresh.commit("init");
+    let out = fresh.ok(&["init", "--yes", "--no-hooks"]);
+    assert!(out.contains("from toolchain starter packs"), "{out}");
+    assert!(fresh.dir.join(".ratchet/checks.yaml").is_file());
+    let checks = fresh.read(".ratchet/checks.yaml");
+    assert!(checks.contains("id: no-verify"), "{checks}");
+    assert!(checks.contains("id: tests-fresh"), "{checks}");
+    assert!(checks.contains("id: no-dbg-macro"), "{checks}");
+    fresh.ok(&["test"]);
+    // Zero `pack:` quote warnings on status.
+    let status = fresh.ok(&["status"]);
+    assert!(!status.contains("quote cannot be checked"), "unexpected pack quote warning:\n{status}");
+}
+
+#[test]
+fn add_pack_inline_and_clean_messages_without_pack_quote_warnings() {
+    let repo = Repo::new("add-inline");
+    repo.write("AGENTS.md", "# Agents\n\nKeep commits small.\n");
+    repo.commit("init");
+
+    let out = repo.ok(&["add", "git-hygiene", "--inline", "--level", "warn", "--no-hooks"]);
+    assert!(out.contains("Added 4 checks from `git-hygiene` to AGENTS.md (level: warn):"), "{out}");
+    assert!(!out.contains("(4 at warn)"), "duplicated count must be gone:\n{out}");
+    assert!(out.contains("Next:"), "{out}");
+    let md = repo.read("AGENTS.md");
+    assert!(md.contains("## no-verify"), "{md}");
+    assert!(md.contains("```rule"), "{md}");
+    assert!(!repo.dir.join(".ratchet/checks.yaml").exists());
+    repo.ok(&["test"]);
+
+    // Also test explicit file target and checks.yaml `pack:` warning absence.
+    let out2 = repo.ok(&["add", "secrets", "--inline", "CLAUDE.md", "--no-hooks"]);
+    assert!(out2.contains("to CLAUDE.md (level: shadow)"), "{out2}");
+    assert!(repo.read("CLAUDE.md").contains("## no-env-edits"));
+    repo.ok(&["test"]);
+
+    let status = repo.ok(&["status"]);
+    assert!(!status.contains("pack:"), "no pack: quote warnings:\n{status}");
+}
+
+#[test]
+fn smart_harness_autodetect_and_custom_bin_flag() {
+    let repo = Repo::new("gemini-only");
+    repo.write("GEMINI.md", "# Rules\n\nAlways use pnpm. Never run npm.\n");
+    repo.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+    repo.commit("init");
+
+    let custom_bin = repo.dir.join("stable/ratchet");
+    std::fs::create_dir_all(custom_bin.parent().unwrap()).unwrap();
+    std::fs::write(&custom_bin, "#!/bin/sh\nexit 0\n").unwrap();
+
+    let out = repo.ok(&["init", "--yes", "--bin", custom_bin.to_str().unwrap()]);
+    assert!(out.contains("Harnesses: gemini (GEMINI.md)"), "{out}");
+    assert!(repo.dir.join(".gemini/settings.json").is_file());
+    assert!(!repo.dir.join(".claude").exists(), "Gemini-only repo must not litter .claude/");
+    assert!(repo.read(".gemini/settings.json").contains(custom_bin.to_str().unwrap()));
+    assert!(out.contains("differs from the currently invoked binary"), "{out}");
+
+    // Antigravity repo (.agents/) auto-detects antigravity without littering .claude/.
+    let agy_repo = Repo::new("agy-only");
+    std::fs::create_dir_all(agy_repo.dir.join(".agents")).unwrap();
+    agy_repo.write("AGENTS.md", "# Rules\n\nAlways use pnpm. Never run npm.\n");
+    agy_repo.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+    agy_repo.commit("init");
+
+    let agy_out = agy_repo.ok(&["init", "--yes"]);
+    assert!(agy_out.contains("Harnesses: antigravity (.agents/)"), "{agy_out}");
+    assert!(agy_repo.dir.join(".agents/hooks.json").is_file());
+    assert!(!agy_repo.dir.join(".claude").exists(), "Antigravity-only repo must not litter .claude/");
+}
+
+#[test]
+fn git_hook_ci_init_doctor_fix_and_lint_fix() {
+    let repo = Repo::new("full-flow");
+    repo.write("CLAUDE.md", "# Rules\n\nAlways use pnpm. Never run npm.\nSee `scripts/Build.sh`.\n\n## Indented\n\n    ```rule\n    when: run\n    deny: yarn *\n    ok: pnpm install\n    bad: yarn add x\n    ```\n");
+    repo.write("scripts/build.sh", "#!/bin/sh\n");
+    repo.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+    repo.commit("init");
+
+    // 1. `lint --fix --dry-run` previews without editing, then `lint --fix` fixes both W103 case mismatch & E001 fence.
+    let dry_fix = repo.run(&["lint", "--fix", "--dry-run"]);
+    assert!(dry_fix.stdout.contains("Would apply 2 fixes") && dry_fix.stdout.contains("(dry-run)"), "{}", dry_fix.stdout);
+    assert!(repo.read("CLAUDE.md").contains("scripts/Build.sh"));
+
+    let real_fix = repo.run(&["lint", "--fix"]);
+    assert_eq!(real_fix.code, 0, "stdout: {}\nstderr: {}", real_fix.stdout, real_fix.stderr);
+    assert!(real_fix.stdout.contains("Applied 2 fixes"), "{}", real_fix.stdout);
+    let fixed_md = repo.read("CLAUDE.md");
+    assert!(fixed_md.contains("scripts/build.sh"), "{fixed_md}");
+    assert!(fixed_md.contains("\n```rule\n"), "{fixed_md}");
+
+    // 2. `ci init --print`, `ci init`, and `init --git-hook --ci`.
+    let printed = repo.ok(&["ci", "init", "--print"]);
+    assert!(printed.contains("actions/checkout@v4") && printed.contains("fetch-depth: 0"), "{printed}");
+    assert!(printed.contains("ratchet lint") && printed.contains("ratchet test") && printed.contains("ratchet check --ci"), "{printed}");
+    assert!(!repo.dir.join(".github/workflows/ratchet.yml").exists());
+
+    let init_out = repo.ok(&["init", "--yes", "--git-hook", "--ci"]);
+    assert!(init_out.contains("Installed git pre-commit hook"), "{init_out}");
+    assert!(init_out.contains("Wrote .github/workflows/ratchet.yml"), "{init_out}");
+    assert!(repo.dir.join(".github/workflows/ratchet.yml").is_file());
+    let hook_status = repo.ok(&["git-hook", "status"]);
+    assert!(hook_status.contains("installed"), "{hook_status}");
+
+    // `ci init` refuses overwrite without `--force`, succeeds with `--force`.
+    assert_eq!(repo.run(&["ci", "init"]).code, 2);
+    repo.ok(&["ci", "init", "--force"]);
+
+    // 3. `doctor --fix --json` repairs stale hooks, corrupt plan.cache.json, missing exclude, and tripped breaker.
+    let state_sub = repo.state_subdir();
+    std::fs::write(state_sub.join("plan.cache.json"), b"{corrupt").unwrap();
+    std::fs::write(
+        state_sub.join("overrides.json"),
+        r#"{"wrong":[],"disabled":false,"tripped_sessions":3}"#,
+    )
+    .unwrap();
+    let settings = repo.read(".claude/settings.local.json");
+    let stamp = settings.split("\"--stamp\"").nth(1).unwrap().split('"').nth(1).unwrap().to_string();
+    repo.write(".claude/settings.local.json", &settings.replace(&stamp, "deadbeefdeadbeef"));
+    std::fs::write(repo.dir.join(".git/info/exclude"), "").unwrap();
+
+    let bad_doc = repo.run(&["doctor", "--json"]);
+    assert_eq!(bad_doc.code, 1, "{}", bad_doc.stdout);
+    let bad_json: serde_json::Value = serde_json::from_str(&bad_doc.stdout).unwrap();
+    assert_eq!(bad_json["ok"], false);
+
+    // Corrupt plan.cache.json again before `--fix` (the read-only `doctor` call refreshed it via `load_plan`).
+    std::fs::write(state_sub.join("plan.cache.json"), b"{corrupt").unwrap();
+    let fixed_doc = repo.run(&["doctor", "--fix", "--json"]);
+    assert_eq!(fixed_doc.code, 0, "stdout: {}\nstderr: {}", fixed_doc.stdout, fixed_doc.stderr);
+    let fixed_json: serde_json::Value = serde_json::from_str(&fixed_doc.stdout).unwrap();
+    assert_eq!(fixed_json["ok"], true, "{}", fixed_doc.stdout);
+    let fixes = fixed_json["fixes_applied"].as_array().unwrap();
+    assert!(fixes.len() >= 4, "expected 4 repairs (breaker, exclude, hooks, cache) in {fixes:?}");
+
+    // 4. `uninstall` cleanly removes the Ratchet git pre-commit hook too.
+    let un = repo.ok(&["uninstall", "--keep-rules"]);
+    assert!(un.contains("git pre-commit hook block removed"), "{un}");
+    assert!(repo.ok(&["git-hook", "status"]).contains("not installed"));
+
+    // 5. External hook manager detection (`.husky/pre-commit`) + `--force`.
+    repo.write(".husky/pre-commit", "pnpm lint\n");
+    let skipped = repo.ok(&["git-hook", "install"]);
+    assert!(skipped.contains("Detected external hook manager `husky`"), "{skipped}");
+    assert!(repo.ok(&["git-hook", "status"]).contains("external manager `husky`"));
+    let forced = repo.ok(&["git-hook", "install", "--force"]);
+    assert!(forced.contains("Installed git pre-commit hook"), "{forced}");
+    repo.ok(&["git-hook", "uninstall"]);
+}
+
+#[test]
+fn audit_reports_shallow_clone_note() {
+    let repo = Repo::new("shallow-audit");
+    repo.write("package.json", "{}\n");
+    repo.write("CLAUDE.md", "# Rules\n\nNever add @ts-ignore.\n");
+    repo.write("src/a.ts", "// @ts-ignore\nexport const x = 1;\n");
+    repo.commit("shallow root");
+    repo.write(".git/shallow", "0123456789abcdef0123456789abcdef01234567\n");
+
+    let out = repo.ok(&["audit", "--no-sessions"]);
+    assert!(out.contains("shallow git clone"), "{out}");
+
+    let json = repo.ok(&["audit", "--no-sessions", "--json"]);
+    let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(doc["shallow_repo"], true);
+}

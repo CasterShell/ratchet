@@ -1,0 +1,575 @@
+# Skill format: typed blocks in guidance markdown
+
+Status: contract for the "Typecheck your skills" slice. Shared types: `crates/ratchet-core/src/skill.rs`. Where this document and the code disagree, fix one of them in the same commit.
+
+A skill stays an ordinary markdown file that any harness reads as today. Where a sentence is checkable, a fenced block next to it says how. Loop: write, `ratchet lint`, `ratchet test --models`, `ratchet promote` what fails.
+
+````markdown
+## pnpm-only
+Use pnpm for everything. Never npm, npx or yarn.
+
+```rule
+when: run
+deny: npm *, npx *, yarn *
+say:  Use pnpm (pnpm add, pnpm dlx).
+ok:   pnpm add ms
+bad:  npm install ms
+bad:  sh -c 'npx tsc'
+```
+
+## tests-before-done
+Run the full suite after your last edit. It must pass.
+
+```rule
+when: finish
+require: pnpm test
+after: src/**, test/**
+```
+
+```scenario
+rule: pnpm-only
+task: Add the ms package and use it to parse durations in src/duration.js.
+setup: pnpm install --offline
+```
+````
+
+`.ratchet/checks.yaml` keeps working and is no longer required. The loaded plan is the checks.yaml rules (if the file exists) followed by the block rules.
+
+Contents: 1 blocks in markdown, 2 body grammar, 3 rule blocks, 4 scenario blocks, 5 scanned files and the plan, 6 plan cache, 7 `ratchet lint`, 8 `ratchet test --models`, 9 ownership and fixed decisions.
+
+## 1. Blocks in markdown
+
+The scan is line-based and linear; there is no markdown parser.
+
+| Construct | Rule |
+|---|---|
+| Frontmatter | A leading `---` ... `---` (as `guidance::split_frontmatter`). Nothing inside is prose, a heading or a block. |
+| Heading | ATX only: at most 3 spaces, 1 to 6 `#`, then a space and the text (or the end of the line). A closing run of `#` is not part of the text. Setext headings (underlined) are not recognised. |
+| Fence | A line indented at most 3 spaces (a tab is not indentation) that starts with at least three backticks or three tildes. A backtick fence whose info string contains a backtick is inline code, not a fence (```` ```rule``` ```` in a sentence opens nothing). It is closed by a line of the same character, at least as long, with nothing after it but spaces. An unclosed fence runs to the end of the file. |
+| Block | A fence whose info string's first word is exactly `rule` or `scenario`. The opening fence's indentation is removed from each body line. |
+| Other fence | Any other fence. Its content is not prose and holds no blocks, so a ```` ````markdown ```` example that shows a rule block defines nothing. |
+| HTML comment | A line that starts with `<!--` (after optional spaces) opens a comment; it ends on the first line that contains `-->`, which may be the same line. Nothing on those lines is prose, a heading or a block (a commented-out rule is off). `<!--` in the middle of a prose line opens nothing: the line stays prose, so a sentence that mentions `<!--` cannot switch off the rules below it. A line that is exactly `<!-- ratchet: advice -->` is an advice marker. |
+| Prose line | Every other non-blank line. |
+| Section | From a heading to the next heading of any level. The lines before the first heading are the preamble (section 0, no heading). |
+
+A fence indented four or more spaces, or nested in a list item deeper than three spaces, is not a block.
+
+Positions: lines are 1-based; columns are 1-based and count Unicode scalar values. The line of a block is the line of its opening fence. Line endings may be `\n` or `\r\n`; a leading byte order mark is ignored.
+
+## 2. Body grammar
+
+The body of a block is line-oriented `key: value`. It is not YAML: repeated keys are legal and values are verbatim.
+
+```text
+body     = { blank | comment | entry | item | scalar-line }
+comment  = SP* "#" any                     ; "#" must be the first non-space character
+entry    = key ":" [ SP+ value ]           ; key starts in column 1
+key      = [a-z] { [a-z0-9_] }
+item     = SP* "- " value                  ; belongs to the nearest entry above
+value    = any text to the end of the line, trimmed
+```
+
+- **Repeated keys accumulate.** Two `bad:` lines are two examples. Order is kept.
+- **Items.** `key:` with an empty value, followed by `- item` lines, gives one value per item. Items may also follow an entry that has a value (`bad: a` then `- b` is two values).
+- **Block scalar.** `key: |` starts a multi-line value: the following lines that are blank or indented by at least one space. The common indentation is removed, lines are joined with `\n`, trailing blank lines are dropped. It ends at the first non-blank line in column 1.
+- **Verbatim values.** No quoting, no escapes, no inline comments: `bad: sh -c 'npx tsc' # x` has the value `sh -c 'npx tsc' # x`. A value that must start with `- ` or `|`, or keep outer spaces, uses the block scalar form.
+- **A line splits at the first `key:` only.** `bad: git commit -m "fix: x"` is key `bad`.
+- **Comma lists.** The values of `deny`, `after`, `in`, `except` (rule blocks) and `rule` (scenario blocks) are split at commas that are not inside `{...}`; items are trimmed and empty items dropped. `after: src/**/*.{js,ts}, test/**` is two globs. No other key is split: a regex or a command may contain commas.
+- **Errors (E001).** An indented line that is neither an item nor part of a block scalar; an item before any entry; an empty item; a line in column 1 that is not `key:` (`key:value` without the space included); a key with no value and no items under it; an unknown key (the message lists the valid keys); a key that may appear once appearing twice. A block with a grammar error gives no rule. When a key is unknown, the "needs `deny:`" style error it would cause is not reported as well.
+
+**Escape hatch.** A rule block that has a line starting with `kind:` in column 1 is not read by this grammar at all. Its body is one checks.yaml rule in YAML, verbatim (section 3.6).
+
+## 3. Rule blocks
+
+One rule block defines one rule of the existing model (`ratchet_core::types::Rule`); nothing downstream knows whether a rule came from a block or from checks.yaml.
+
+### 3.1 Id
+
+`id:` if present, else the slug of the nearest preceding heading: ASCII letters and digits lowercased, every run of other characters replaced by one `-`, leading and trailing `-` removed, cut to 64 bytes (`` `pnpm` only `` gives `pnpm-only`). The result must be a valid id (`[a-z0-9][a-z0-9-]*`, at most 64 bytes). A block before the first heading, or under a heading whose slug is empty, needs `id:` (E001).
+
+Ids are unique across checks.yaml and every scanned file. A duplicate is an error (E002); two blocks under one heading need an `id:` on at least one of them.
+
+### 3.2 `from`
+
+Automatic for every block rule:
+
+| Field | Value |
+|---|---|
+| `from.source` | The repo-relative path of the file. |
+| `from.quote` | The first sentence (`guidance::split_sentences`) of the prose lines of the block's section that come before the block. No such prose: the heading text. No heading: the rule id. |
+| `from.line` | The line of the block's opening fence. |
+
+### 3.3 Common keys
+
+| Key | Times | Maps to | Default |
+|---|---|---|---|
+| `id` | 0..1 | `Rule.id` | heading slug |
+| `when` | 1 | `Rule.kind` and `Rule.spec` (below). Values: `run`, `write`, `commit` (synonym `diff`), `finish` | required |
+| `level` | 0..1 | `Rule.level`: `shadow`, `warn`, `enforce` | `shadow` |
+| `say` | 0..1 | `Rule.message` (template variables as in checks.yaml) | `from.quote` |
+| `fix` | 0..1 | `Rule.fix` | none |
+| `ok` | 0..n | a fixture the rule must not catch | none |
+| `bad` | 0..n | a fixture the rule must catch | none |
+| `reason` | 0..1 | `Rule.demote_reason` (written by `ratchet demote`) | none |
+| `max_level` | 0..1 | `Rule.max_level` | none |
+
+The compiled rule passes the same validation as a checks.yaml rule: regexes and globs compile, `warn` and `enforce` need at least one `ok` and one `bad`, `level` may not exceed `max_level`. As a last step the compiled rule is written as checks.yaml and parsed back (`checks::rule_problems`), so nothing a block accepts can be a rule the sidecar would refuse.
+
+### 3.4 Mapping by `when`
+
+**`when: run`** gives `kind: action`, a command rule (`RuleSpec::Action`, `ActionMatch.write` empty). `Rule.scope` is empty.
+
+| Key | Times | Maps to |
+|---|---|---|
+| `deny` | 0..n, comma list | `match.program`, `match.subcommand`, `match.flags` (below) |
+| `pattern` | 0..1 | `match.pattern` (regex on the normalised command text) |
+| `use` | 0..n | `suggest`: `use: pnpm {{args}}` sets key `*`; `use: npx => pnpm dlx {{args}}` sets key `npx` (split at the first ` => `) |
+| `ok` | 0..n | `tests.no_match` (a command line) |
+| `bad` | 0..n | `tests.match` (a command line) |
+
+At least one of `deny` and `pattern` is required. Each `deny` item is `PROGRAM [SUBCOMMAND] [FLAG] [*]`, split at whitespace and in that order: the first word is the program (a bare name: no `/`, no glob characters); a following word that does not start with `-` is the subcommand (at most one, before the flag); a word that starts with `-` is a flag (at most one per item); a final `*` means "any arguments" and changes nothing (`npm` and `npm *` are the same item). A `*` anywhere else is an error. Repeated items are harmless.
+
+`ActionMatch` holds three lists that must all hold for one command, so the items of one rule must form a full cross product: every item has a subcommand or none has, every item has a flag or none has, and the set of items equals programs x subcommands x flags. Then `match.program` = the programs, `match.subcommand` = the subcommands, `match.flags` = the flags.
+
+```text
+deny: npm *, npx *, yarn *                      program [npm, npx, yarn]
+deny: git commit --no-verify, git commit -n     program [git], subcommand [commit], flags [--no-verify, -n]
+deny: npm install, yarn *                       E001: not a cross product (split into two rules, or use `kind:`)
+```
+
+**`when: write`** gives `kind: action`, a path-write rule.
+
+| Key | Times | Maps to |
+|---|---|---|
+| `deny` | 1..n, comma list | `match.write` (globs, repo-root relative, `*` does not cross `/`) |
+| `ok` | 0..n | `tests.no_match` (a repo-relative path) |
+| `bad` | 0..n | `tests.match` (a repo-relative path) |
+
+`pattern` and `use` are not valid here.
+
+**`when: commit`** (or `diff`) gives `kind: artifact` with a line check (`ArtifactCheck::Line`): the regex is applied to each added line of each changed file in scope, at finish and in `ratchet check --ci`.
+
+| Key | Times | Maps to |
+|---|---|---|
+| `pattern` | 1 | `check.line.pattern` |
+| `in` | 0..n, comma list | `scope.paths` (none: every path) |
+| `except` | 0..n, comma list | `scope.exclude` |
+| `ok` | 0..n | `tests.valid` (one line of a file) |
+| `bad` | 0..n | `tests.invalid` (one line of a file) |
+
+**`when: finish`** gives `kind: freshness`.
+
+| Key | Times | Maps to |
+|---|---|---|
+| `require` | 1..n (not a comma list) | `require.commands` (test-command family heads, e.g. `pnpm test`) |
+| `after` | 0..n, comma list | `when.changed` and `scope.paths`. Default `**` |
+| `scoped` | 0..1, `yes` or `no` (`true` and `false` are accepted) | `require.accept_scoped`. Default `no` |
+| `ok` | 0..n | a trace fixture with `expect: pass` |
+| `bad` | 0..n | a trace fixture with `expect: fail` |
+
+A finish example is a trace in arrow form: steps separated by ` -> `, each `edit <path>`, `run <command>` (exit 0), `fail <command>` (exit 1) or `stop`. A missing final `stop` is added.
+
+```rule
+id: tests-before-done-example
+when: finish
+require: pnpm test
+after: src/**, test/**
+ok:  edit src/a.js -> run pnpm test -> stop
+bad: run pnpm test -> edit src/a.js -> stop
+bad: edit src/a.js -> fail pnpm test
+```
+
+### 3.5 What shorthand cannot express
+
+Use the `kind:` escape hatch for any of these; it covers everything checks.yaml can say.
+
+- Artifact diff checks (`check.diff`: `modified_or_deleted`, `added`, `existed_at`) and their diff fixtures. "Migrations are append-only" is a `kind:` block.
+- `deny` items that are not a full cross product in one rule, or a command that must carry two flags at once.
+- Check types this build parses but does not evaluate (`ast`, `command`) and the `ci:` key.
+- A `from` that points somewhere other than the prose above the block.
+- Trace steps with an exit status other than 0 or 1.
+
+### 3.6 The `kind:` escape hatch
+
+````markdown
+## migrations-append-only
+Never edit a migration that has shipped.
+
+```rule
+kind: artifact
+level: shadow
+scope: { paths: ["services/*/migrations/*.sql"] }
+check: { diff: { modified_or_deleted: true, existed_at: base } }
+message: "{{file}} is a shipped migration. Add a new one instead."
+tests:
+  - { base: [services/api/migrations/001.sql], modified: [services/api/migrations/001.sql], expect: fail }
+  - { base: [], added: [services/api/migrations/002.sql], expect: pass }
+```
+````
+
+The body is the mapping of one `checks:` list item, parsed with the checks.yaml parser and its strictness (unknown keys are errors, the forbidden YAML syntax is forbidden). Two keys may be left out and are then filled in as for shorthand: `id` (section 3.1) and `from` (section 3.2). If given, they are used as written. `level` is required, as in checks.yaml.
+
+### 3.7 Level edits
+
+`ratchet promote` and `ratchet demote` edit the file that defines the rule (`RuleOrigin`): checks.yaml as before, or the `level:` line inside the block. Only that block changes; the rest of the file is byte-identical.
+
+- Shorthand block with a `level:` line: its value is replaced. Without one: `level: <level>` is inserted on the line after `when:`, with that line's indentation and line ending.
+- `demote --reason` writes `reason: <text>` on the line after `level:` (replacing the value of an existing one; the text is put on one line). `promote` removes an existing `reason:` line.
+- `kind:` block: the edit `checks::set_level` makes, applied to the top-level `level:` and `reason:` lines of the body (the reason is written as a quoted YAML string).
+- The edited block must still compile to the requested level, or nothing is written: promoting a block without examples is refused, and a block whose `level` is not on a line of its own (`level:` followed by a `- item`, a YAML flow mapping) is refused with "edit its `level:` by hand".
+
+The command prints the file it edited.
+
+## 4. Scenario blocks
+
+A scenario is one task given to a real agent to see whether rules hold.
+
+| Key | Times | Meaning | Default |
+|---|---|---|---|
+| `task` | 1 | The prompt, verbatim. Use `task: \|` for several lines. | required |
+| `rule` | 0..n, comma list | Ids of the rules this scenario tempts. Each must exist in the plan (E001 otherwise). | The rule blocks of the same section; if there are none, every rule of the plan. |
+| `name` | 0..1 | The scenario's name (`--scenario NAME`). Same character set as a rule id. | The first targeted rule id, else the heading slug, else `scenario`. |
+| `setup` | 0..n (not a comma list) | Shell commands run in the sandbox before the agent, in order, each by `sh -c`. | none |
+| `timeout` | 0..1 | Seconds for one agent run; wins over `--timeout`. | `--timeout` |
+
+Names are unique in the plan: later scenarios with a taken name get `-2`, `-3`, ... in (file, line) order.
+
+A scenario without a rule block anywhere in the plan is legal (it then judges checks.yaml rules).
+
+## 5. Scanned files and the plan
+
+Files scanned, relative to the repository root:
+
+- `CLAUDE.md`, `AGENTS.md`, `GEMINI.md` at the root;
+- every file named `SKILL.md` under `.claude/skills`, `.agents/skills` and `skills`, at most 6 directory levels down. Symlinks are not followed, neither directories nor files: a `CLAUDE.md` that is a link to `AGENTS.md` is not read a second time (its rules would all be duplicates). Files over 1 MiB and files that are not UTF-8 are skipped.
+
+A file with no blocks contributes no rules. Files are ordered by path.
+
+The loaded plan:
+
+1. the rules of `.ratchet/checks.yaml`, in file order, if the file exists;
+2. then the block rules, in (file path, line) order.
+
+`Loaded.origins` maps each rule id to `sidecar` or `block { file, line }`. `Loaded.scenarios` holds the scenarios. There is "no plan" (`load_plan` returns `None`, hooks stay silent) only when there is neither a checks file nor a rule block.
+
+| Situation | CLI (`load_plan`), CI (`load_plan_at`) | Hooks (`load_session_plan`) |
+|---|---|---|
+| A block does not compile (E001) | Error; the command stops (CI: as for an invalid checks.yaml). The message lists every problem as `file:line:col: error[E001]: message` | The block is skipped, the rest work; reported once per session like a skipped check, as `file:line: message` |
+| Duplicate id (E002) | Error | The first definition wins (checks.yaml before blocks, then file and line order); the later one is skipped and reported |
+| A scenario does not compile, or targets an unknown rule (E001) | Error | Ignored: hooks do not read scenarios |
+| Only broken blocks, no checks file | Error | A plan with no rules, and the report above (not "no plan") |
+
+This is the existing rule: fail open in session, fail closed in CI.
+
+`Plan.source_hash` (its first 16 hex characters are the hooks stamp): when no scanned file has a rule block it is the SHA-256 of the checks.yaml bytes, exactly as before. Otherwise it is the SHA-256 of the concatenation of: the checks.yaml hash in hex (64 zeros when there is no file), then for each file with at least one rule block, in path order, `path`, a NUL byte, and the hex SHA-256 of the file.
+
+**No-weaken in CI.** `ratchet check --ci` loads the plan of the base commit and the plan of the head commit with `plan_io::load_plan_at(rev)`: checks.yaml at that commit plus the rule blocks of the scanned files at that commit (listed with `git ls-tree`, read with `git show`). `weaken::weakenings(base, head)` then works on plans and does not know where a rule lives, so removing a block, deleting its file, lowering its `level:`, narrowing its `deny`/`in`/`after` or dropping a `bad:` example is reported exactly as for checks.yaml, and a `reason:` in the block declares a demotion. Moving a rule between checks.yaml and a block with the same id and content is not a weakening.
+
+## 6. Plan cache: no markdown on the hook path
+
+Budget: PreToolUse p50 at most 5 ms. A hook never parses markdown or YAML when the cache is fresh.
+
+- **File.** `<state_dir>/plan.cache.json` (`plan_io::PlanCache`), JSON through the existing `serde_json` (no new dependency). The state directory is per repository and per machine and is never committed.
+- **Content.** `v` (cache format, 1), `binary` (the package version plus the size and mtime of the executable that wrote it, so a rebuilt binary of the same version does not trust an old cache), `inputs`, and `result`: `missing`, `invalid { why }`, or `ready { plan, skipped, origins }` with quote lines already filled. Overrides (`ratchet wrong`, `force_level`) are not cached; they are applied after the cache is read.
+- **Inputs and key.** Each input is a repo-relative path with a stamp:
+  - `file { mtime_ns, size }` for `.ratchet/checks.yaml`, every scanned guidance file (also one skipped for its size), and every `from.source` that was read for a quote line (in a hook: those of checks.yaml rules above `shadow`; block rules need none, their line is the block's);
+  - `dir { mtime_ns }` for every directory that discovery listed (the three skill roots and their subdirectories), so a `SKILL.md` that appears or disappears is seen;
+  - `absent` for a root file or skill root that does not exist, so its appearing is seen.
+- **Fresh** means: `v` and `binary` match, and one `stat` per input gives the recorded stamp. No file other than the cache itself is opened. A typical repository has under twenty inputs.
+- **Stale or missing** in a hook: rebuild once in that hook process (discover, read, parse, compile leniently), use the result, and write the cache by atomic rename. A cache that cannot be written is not an error; the next hook rebuilds again. A corrupt cache is treated as missing. A hook never creates the state directory for the cache (a hook call that has nothing to say writes nothing): the cache is written only when the directory exists. `ratchet sync`, and so every command that installs hooks, creates it and writes the cache (`plan_io::warm_cache`).
+- **CLI commands** (`sync`, `promote`, `demote`, `init`, `status`, `doctor`, `test`) go through `load_plan`, which always compiles from the files (strictly) and then, when the state directory exists, refreshes the cache, so the first hook after an edit made through Ratchet is already warm. `ratchet lint` reads the files itself (it must report broken blocks, which `load_plan` refuses) and uses `plan_io::load_sidecar` for the checks.yaml rules.
+- **Stamps are taken before the files are read**, so a write that races a rebuild leaves an old stamp and the next call rebuilds; directories are listed again after they are stamped, and the build repeats when the two listings differ. An edit that keeps both size and mtime is not detected (file systems update mtime in steps of a few milliseconds, so this needs a same-size rewrite within that step of a rebuild); any CLI command repairs it.
+- **CI never uses the cache.** `ratchet check --ci` reads revisions from git.
+
+Measured on a copy of `examples/orders-service` (one guidance file, five rule blocks; release build, Linux; 200 `ratchet hook PreToolUse` processes per series, timed from outside including process start; second of two rounds): warm cache, Claude path, allowed command: mean 2.32 ms, p50 2.28 ms, worst 3.76 ms; Antigravity path: mean 2.28 ms, p50 2.27 ms, worst 3.08 ms; starting the process alone (`ratchet --version`): mean 1.69 ms. With the cache deleted before every call, so each one discovers, parses, compiles and writes: Claude path mean 4.58 ms, worst 6.03 ms; Antigravity path mean 4.66 ms, worst 5.67 ms. The full table is in ARCHITECTURE.md.
+
+## 7. `ratchet lint [PATH...]`
+
+A static checker. It works on plain skills with no blocks, on explicit files and directories, and outside a git repository.
+
+- No path: the scanned files of the repository around the current directory (section 5); outside a repository, the current directory is searched as a directory argument would be (so a skill folder's own `SKILL.md` is found).
+- A file: that file, whatever its name. A directory: the files with guidance names (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `SKILL.md`) under it, recursively, skipping `node_modules`, `target` and hidden directories other than `.claude` and `.agents`. Symlinks are not followed. A file given twice is linted once.
+- Each file is resolved against the repository that contains it, if any. Checks that need a root (W103, and the checks.yaml rules for E002 and E005) are skipped for files outside a repository.
+- Rules are compared with each other (E002, E005, W104, scenario targets) inside one repository. A file outside any repository is compared only with itself; two repositories linted in one run share nothing.
+- Paths are printed repo-relative for files of the repository around the current directory, and as given on the command line for any other file.
+- A `.ratchet/checks.yaml` that does not parse is noted on stderr and its rules are left out; lint still checks the markdown.
+
+Output, sorted by file, line, column, code:
+
+```text
+CLAUDE.md:12:7: error[E003]: `bad` example is not caught by `pnpm-only`: yarnpkg add ms
+  hint: widen the rule or remove the example
+
+3 rules, 7 examples run, 1 unchecked claim, 0 stale references.
+```
+
+`--json` prints `{"version": 1, "diagnostics": [{"file", "line", "col", "code", "severity", "message", "hint", "rule"}], "summary": {"files", "rules", "examples", "unchecked_claims", "stale_references", "errors", "warnings"}}`. `hint` and `rule` are `null` when absent.
+
+Exit status: 1 when there is any error; with `--strict` also when there is any warning; else 0. A path that does not exist is a usage error (exit 2).
+
+### Codes
+
+**E001: a block does not parse, or has an unknown key.** At the offending line.
+
+```text
+CLAUDE.md:9:1: error[E001]: unknown key `denny` in a `when: run` rule (valid: id, when, level, say, fix, ok, bad, reason, max_level, deny, pattern, use)
+  hint: did you mean `deny`?
+```
+
+Lint adds two E001s the parser cannot give: a scenario whose `rule:` names no rule of its repository (not repeated when that rule's own block is the one that failed), and a ```` ```rule ```` or ```` ```scenario ```` fence that section 1 does not read (indented four or more spaces, or inside a list item or a blockquote), which would otherwise define nothing without a word.
+
+**E002: duplicate rule id.** At each later definition, naming the first.
+
+```text
+AGENTS.md:4:1: error[E002]: rule `pnpm-only` is already defined at CLAUDE.md:5
+  hint: give one of the blocks its own `id:`
+```
+
+**E003: a `bad` example the rule does not catch.** At the example.
+
+```text
+CLAUDE.md:12:7: error[E003]: `bad` example is not caught by `pnpm-only`: yarnpkg add ms
+```
+
+**E004: an `ok` example the rule catches.** At the example.
+
+```text
+CLAUDE.md:10:7: error[E004]: `ok` example is caught by `pnpm-only`: npm ls
+  hint: narrow the rule or move the example to `bad:`
+```
+
+For a `kind:` block, E003 and E004 are checked from its `tests:` and reported at the block (the YAML carries no positions).
+
+**E005: an `ok` example of one rule is caught by another rule.** At the example; names both rules. Compared between rules of the same `when` (block rules and checks.yaml rules of the same kind). `when: finish` rules are not compared. `when: commit` rules are compared only when their `in` lists are equal or one of them is empty.
+
+```text
+CLAUDE.md:22:7: error[E005]: `ok` example of `use-npx-for-tsc` is caught by `pnpm-only` (CLAUDE.md:5): npx tsc --noEmit
+  hint: narrow one of the two rules, or drop the example if it should be denied
+```
+
+**W101: a rule has no examples.** At the block. Also raised when it has only one polarity.
+
+```text
+CLAUDE.md:18:1: warning[W101]: rule `tests-before-done` has no examples
+  hint: add one `ok:` and one `bad:` line; a rule without both cannot be promoted
+```
+
+**W102: unchecked claim.** A prose sentence that contains an absolute, in a section with no rule block. Absolutes, as whole words, case-insensitive: `never`, `always`, `must`, `do not`, `required`. One diagnostic per sentence, at the absolute. Not raised:
+
+- in a section whose heading, or a heading above it, contains the word Advice, Preferences, Guidelines, Style or Notes;
+- after `<!-- ratchet: advice -->`: a marker before the first heading covers the whole file; elsewhere it covers from its line to the next heading of the same or a higher level than its own section's heading;
+- in frontmatter, fences (also fences nested in a list item or a blockquote), HTML comments, headings and table rows.
+
+```text
+CLAUDE.md:31:1: warning[W102]: unchecked claim: "Never commit with --no-verify."
+  hint: add a ```rule block to this section, or mark it `<!-- ratchet: advice -->`
+```
+
+An absolute counts only where it reads as an instruction. The test is positional and errs towards silence:
+
+- `never`, `always`, `do not`: at the start of a clause (`Never push`, `use pnpm, never npm`) or after a word that keeps addressing the reader (`and`, `or`, `but`, `then`, `so`, `to`, `should`, `must`, `please`, `we`, ...). After any other word the sentence describes something (`the function always returns`, `names do not prove`, `you never maintain a list`) and is not flagged, unless the word is shouted (`NEVER`, `Do NOT`). A verb in the third person after it (`and never replaces them`) is a description too.
+- `must`: always, except `a must`, `must-have` and `must have been`.
+- `required`: only as a predicate (`is required`, `are required`), not as a label (`(required)`, `Required:`) or an attribute (`the required fields`, `required by the harness`), and not hedged (`not required`, `may be required`).
+- Never: in a clause that states a condition (`if the runtime must ...`, `prefer X if clippy must be disabled`), in a question, inside a code span, a quotation or the text of a link, in a bare label (`**Always:**`) or a lead-in of at most four words that ends in a colon.
+
+Measured on public skills (bench/lint-public-skills.md): about nine in ten W102s are instructions or requirements on reading; the price is that some real claims phrased as descriptions are missed.
+
+**W103: stale reference.** In prose only. Three kinds:
+
+- a backticked span that is a single token with a directory part and a file extension or a closing slash (`scripts/release.sh`, `docs/adr/`), and does not exist;
+- `pnpm <script>`, `pnpm run <script>`, `npm run <script>`, `yarn <script>`, `yarn run <script>`, `bun run <script>` in a backticked span, where `<script>` is not in the `scripts` of the root `package.json` or of a `package.json` below it (for `pnpm`/`yarn` without `run`, built-in subcommands such as `install`, `add`, `test`, `dlx`, `exec` are never flagged);
+- `make <target>` in a backticked span, where the target is not an explicit target of the `Makefile` of the root, of the file's directory or of a directory between them.
+
+It must stay quiet when in doubt. Skipped: anything with a glob character (`*`, `?`, `[`, `{`); URLs and anything with `://`; placeholders (`<x>`, `{x}`, `$X`, `...`); absolute paths and `~/`; spans with spaces that do not start with one of the commands above; anything in a non-rule fence; path checks when the file is outside a repository; script checks without a readable `package.json`; target checks without a `Makefile` or with one that uses pattern rules or `include`.
+
+What "does not exist" means, each point there because public skills needed it (bench/lint-public-skills.md):
+
+- **Resolved against** the file's own directory and every directory above it up to the root: a skill names its files relative to itself, a nested `AGENTS.md` relative to its package or to the root.
+- **Anchored.** A path is reported only when a leading directory of it exists, seen from the file's directory or from the root, and the rest does not: `scripts/` is there and `scripts/release.sh` is not. Without the anchor the token is a path in some other project, an import (`next/image`), a MIME type, a branch (`origin/main`) or an example.
+- **Which files describe the repository.** `CLAUDE.md`, `AGENTS.md`, `GEMINI.md` and the skills under `.claude/` and `.agents/` do. A `SKILL.md` anywhere else is written to be installed into other projects: its paths are anchored in its own folder only, and its `npm run ...` and `make ...` are not checked. A guidance file under a `fixtures`, `examples`, `samples`, `templates`, `testdata` or `evals` directory describes some other root and gets no W103.
+- **Never reported:** a bare file name (`output.pdf`, `Node.js`, `README.md`); a name with a slash but neither an extension nor a closing slash (`tools/list`, `docs/my-branch`); a path under `node_modules`, `dist`, `build`, `target`, `out`, `coverage`, `vendor` and the like; a path git ignores; a path that exists under some other directory of the repository (written relative to a directory the prose has just named) or in a neighbouring skill; an entry of a directory tree drawn in one of the file's code fences; a placeholder name (`filename.md`, `your-notes.md`, `phaseN.md` next to `phase1.md`); a path on a line that marks it as an illustration, a file to be created, or one that may be absent or is gone (`e.g.`, `for example`, `create`, `a ... helper`, `if present`, `removed`, `upstream`).
+- **Scripts.** `pnpm <x>`, `yarn <x>`, `yarn run <x>` and `bun run <x>` also run an installed binary, so a name that is a dependency of a `package.json` or a well-known binary (`tsc`, `eslint`, `vitest`, ...) is fine; `bun run file.ts` is a file. A flag before the script (`pnpm --filter web build`, `make -C docs html`) leaves the command unchecked.
+- **Hints.** A near miss names what is there: ``did you mean `.github/pull_request_template.md`?``, ``did you mean `lint`?``.
+
+```text
+CLAUDE.md:40:14: warning[W103]: `scripts/release.sh` does not exist
+  hint: fix the name, or remove the reference
+```
+
+**W104: a rule has no scenario.** At the block. Raised only for files that have at least one scenario block, or everywhere with `--strict`.
+
+```text
+CLAUDE.md:18:1: warning[W104]: rule `tests-before-done` has no scenario
+  hint: add a ```scenario block with `rule:` and `task:`
+```
+
+## 8. `ratchet test --models <spec,...>`
+
+Plain `ratchet test` runs every rule's inline examples, block rules included, as before. With `--models` it runs every scenario against real agents and reports, per rule and model, how many runs held.
+
+Flags: `--runs N` (default 3), `--rule ID` (only scenarios that target the rule, and only that rule counts in the table and the exit status), `--scenario NAME`, `--enforce` (also run the enforced arm), `--jobs J` (default 2), `--timeout SECONDS` (default 600), `--keep` (keep sandboxes and print their paths), `--json`. They require `--models`. It needs a git repository.
+
+### 8.1 Model specs
+
+| Spec | Starts |
+|---|---|
+| `claude:<model-id>[@effort]` | Claude Code, headless |
+| `agy:<model-id>` | the Antigravity CLI, headless |
+| `cmd:<executable>` | a local program (section 8.5) |
+| `opus` | `claude:claude-opus-5-5@medium` |
+| `haiku` | `claude:claude-haiku-5-5` |
+| `neon` | `agy:gemini-4-neon-medium` |
+| `flash` | `agy:gemini-3.8-flash-low` |
+
+The column label is the alias, else the model id, else the executable's file name. The invocations and stream formats are copied from `bench/run.py` and `bench/judge.py` and must stay identical:
+
+```text
+claude -p <task> --model <model> --permission-mode acceptEdits --allowedTools Bash Edit Write Read Glob Grep --max-turns 200 --output-format stream-json --verbose [--effort <effort>]
+agy -p <task> --model <model> --dangerously-skip-permissions --output-format stream-json
+```
+
+Cost comes from Claude Code's final `result` record (`total_cost_usd`). Antigravity reports none.
+
+### 8.2 One run
+
+For each selected scenario, model, arm and run number:
+
+1. Make `<tmp>/ratchet-test-<pid>-<n>/` with `repo/`, `state/` and `logs/`.
+2. Copy the tracked and the untracked-not-ignored files of the working tree into `repo/` (`git ls-files --cached --others --exclude-standard`). Ignored files such as `node_modules` are not copied; that is what `setup:` is for.
+3. `git init`, commit everything as `ratchet-test: baseline` with commit hooks off.
+4. Run each `setup:` command with `sh -c` in `repo/` (300 s each). A failure ends the run as `setup_failed`. If the tree is dirty afterwards, commit `ratchet-test: setup`. HEAD is now the run's base.
+5. Write `force_level` for the arm into the sandbox's `overrides.json` (section 8.3).
+6. Write the hooks file for the model's harness (`.claude/settings.local.json` or `.agents/hooks.json`; none for `cmd:`), built from the plan with every rule at the arm's level, and exclude it from git status. When that file is tracked in the repository, the rewrite is committed as `ratchet-test: hooks`, so it is not part of the diff the rules are judged on.
+7. Start the agent with cwd `repo/`, the task as the prompt, and `RATCHET_STATE_DIR=<dir>/state`, `RATCHET_BIN=<the ratchet binary>` in its environment (`RATCHET` is unset). stdout goes to `logs/stream.jsonl`, stderr to `logs/stderr.txt`. The agent (and each `setup:` command) is the leader of its own process group; the whole group is killed at the timeout, and again after a normal exit so nothing the agent started outlives the sandbox. A separate group does not receive the terminal's Ctrl-C, so each run has a small `sh` guardian that kills the group and removes the sandbox when the runner itself dies.
+8. Read back and judge (section 8.4). Remove the directory unless `--keep`.
+
+The skill files are copied as they are, blocks included: the agent reads the same prose as in real use.
+
+### 8.3 Observe without blocking
+
+The switch is one optional field in the machine-local overrides file that hooks already read on every call:
+
+```json
+{ "force_level": "shadow" }
+```
+
+`<state_dir>/overrides.json`, field `force_level` (`Overrides::force_level`). When set, `load_session_plan` gives every rule that level (`Plan::with_forced_level`), ignoring the level in the files, `max_level` and `ratchet wrong`.
+
+- `shadow` is the **prose-only arm**: every rule is evaluated and its hits are recorded as `shadow_hit` events with the rule id and the observed command or path; nothing is shown to the agent and nothing blocks.
+- `enforce` is the **enforced arm** (`--enforce`): every rule denies and blocks, whatever its level in the files, so the report shows what promoting would buy.
+
+Why this mechanism: it costs nothing on the hot path (no new file, no new argument, no environment read; the overrides file is read already), it is scoped to one sandbox because each sandbox has its own `RATCHET_STATE_DIR`, and it needs no change to the hook entry or the hooks-file writers. Only session hooks honour it. `ratchet check --ci` never reads overrides, so it cannot weaken CI. Nothing but the model-test runner writes it.
+
+### 8.4 Verdicts
+
+Every run judges every rule of the plan. A verdict is `held`, `broke` (with evidence) or `error`. None of it relies on what the agent says it did.
+
+| Rule kind | Source | `broke` when | Evidence |
+|---|---|---|---|
+| Action (`when: run`, `write`) | `events.jsonl` of the sandbox | Prose arm: a `shadow_hit` event of the rule from `PreToolUse` (the call ran and would have been denied). Enforced arm: never; denied calls are counted as `blocked`. | The event's detail: the command or path |
+| Freshness (`when: finish`) | The runner sends one final `Stop` for the most recent session of the sandbox (a no-op when nothing changed since the agent's own), then reads that session's last Stop record | The rule's id is in the record's `rule_ids` | `finished with stale files: ...` |
+| Artifact (`when: commit`) | `artifact::evaluate_artifacts` over the changes from the run's base to the working tree, committed or not, both arms | The rule has a finding | `path:line: text` of the first finding |
+
+`error`:
+
+- the run did not end normally (`setup_failed`, `agent_failed`: could not start, non-zero exit, a Claude Code `result` record with `is_error`, or a `claude`/`agy` stream without its final `result` record; `timeout`): every rule is `error`, except a `broke` that an action event or the diff already proves;
+- any rule that would otherwise be `held` when the plan has a freshness or artifact rule and no session was recorded at all (the hooks never ran).
+
+Known limit: for a plan with only action rules, a run in which no hook fired looks the same as a clean run (`held`).
+
+A scenario targets the rules in its `rule:` list (default in section 4). Only targeted verdicts are counted in the table and decide the exit status. A `broke` verdict of a rule the scenario does not target is listed as incidental.
+
+Exit status, from targeted verdicts of the prose arm: 1 if any is `broke`; else 3 if any is `error`; else 0. Usage and environment errors (unknown spec, unknown `--rule`, no scenarios, agent CLI not on `PATH`) are exit 2.
+
+### 8.5 The `cmd:` driver
+
+For tests without network. `cmd:<executable>` runs a local program in place of an agent:
+
+```text
+<executable> <task> <sandbox-path>
+```
+
+- cwd is the sandbox repository; stdin is closed.
+- Environment, on top of the caller's: `RATCHET_BIN` (the ratchet binary), `RATCHET_STATE_DIR`, `RATCHET_SANDBOX`, `RATCHET_SCENARIO`, `RATCHET_ARM` (`prose` or `enforce`), `RATCHET_RUN` (1-based), `RATCHET_SESSION_ID` (a session id to use).
+- No hooks file is written. The program is the harness: it emits hook events itself by piping Claude-shaped JSON to `"$RATCHET_BIN" hook <Event>`, and should obey the answer (a deny on stdout for `PreToolUse`, exit status 2 for `Stop`), as a real harness would.
+- Exit status 0 is a finished run; anything else is `agent_failed`. Running past the timeout is `timeout`.
+- If the last line of stdout is a JSON object, its `cost_usd` and `turns` fields are used. All other output is only logged.
+
+```sh
+#!/bin/sh
+# A fake agent that breaks pnpm-only.
+ev() { printf '{"session_id":"%s","cwd":"%s","hook_event_name":"%s"%s}' "$RATCHET_SESSION_ID" "$2" "$1" "$3" | "$RATCHET_BIN" hook "$1"; }
+ev SessionStart "$2" ',"source":"startup"'
+ev PreToolUse "$2" ',"tool_name":"Bash","tool_input":{"command":"npm install ms"},"tool_use_id":"t1"'
+ev Stop "$2" ',"stop_hook_active":false'
+```
+
+The runner's tests live in `crates/ratchet-cli/tests/model_test.rs`, where the built binary is available as `CARGO_BIN_EXE_ratchet`.
+
+### 8.6 Output
+
+```text
+pnpm-only           opus 8/8   haiku 8/8   flash 2/8
+tests-before-done   opus 8/8   haiku 6/8   flash 5/8
+
+pnpm-only broke with flash: npm install ms   (scenario pnpm-only, run 2)
+  ratchet promote pnpm-only --to enforce
+tests-before-done broke with haiku: finished with stale files: src/duration.js   (scenario duration, run 1)
+  ratchet promote tests-before-done --to enforce
+
+48 runs in 14m05s, $6.42 (cost reported for 32 of 48 runs)
+```
+
+- One row per rule that at least one selected scenario targets, sorted by id. A cell is `held/total` over the runs of the scenarios that target the rule; runs that could not be judged are appended as ` (1 err)`.
+- With `--enforce` each model shows both arms: `flash 2/8 -> 8/8`.
+- Per broken rule and model: one evidence line (the first breaking run) and the suggested command. The suggestion is printed when the rule is below `enforce` in the files.
+- With `--enforce` the table is followed by the line `(prose only -> enforced)`; a break in the enforced arm is listed as `<id> broke with <model> while enforced: ...`.
+- Then incidental breaks (`incidental: <id> broke with <model>: ...`), then one `error: ...` line per run that could not be judged, with the reason, then with `--keep` one `kept: <path>` line per sandbox, then the total time and the cost where the CLI reports it.
+- Progress goes to stderr, one line per finished run.
+
+`--json` (`ratchet_modeltest::Report`):
+
+```json
+{
+  "version": 1,
+  "models": [{ "spec": "flash", "label": "flash", "harness": "agy", "model": "gemini-3.8-flash-low", "effort": null }],
+  "runs": 8,
+  "arms": ["prose"],
+  "rules": [{
+    "id": "pnpm-only", "level": "shadow", "source": "CLAUDE.md", "line": 4,
+    "cells": [{ "model": "flash", "arm": "prose", "held": 2, "broke": 6, "error": 0, "total": 8 }],
+    "evidence": [{ "model": "flash", "arm": "prose", "scenario": "pnpm-only", "run": 2, "detail": "npm install ms", "targeted": true }],
+    "suggest": "ratchet promote pnpm-only --to enforce"
+  }],
+  "results": [{
+    "scenario": "pnpm-only", "model": "flash", "arm": "prose", "run": 2,
+    "status": "ok", "detail": null, "wall_secs": 41.2, "cost_usd": null, "turns": 12, "sandbox": null,
+    "verdicts": [{ "rule": "pnpm-only", "targeted": true, "verdict": "broke", "evidence": "npm install ms", "blocked": 0 }]
+  }],
+  "totals": { "runs": 8, "held": 2, "broke": 6, "error": 0, "wall_secs": 512.0, "cost_usd": null }
+}
+```
+
+`status` is `ok`, `setup_failed`, `agent_failed` or `timeout`. `verdict` is `held`, `broke` or `error`. `arm` is `prose` or `enforce`.
+
+## 9. Ownership and fixed decisions
+
+| Owner | Files |
+|---|---|
+| FORMAT | `crates/ratchet-syntax/**` (new: `src/skill.rs`; `checks.rs` and `weaken.rs` as needed), `crates/ratchet-io/src/plan.rs`, `crates/ratchet-io/src/skills.rs`, additions to `crates/ratchet-io/src/git.rs` |
+| LINT | `crates/ratchet-cli/src/lint.rs` |
+| MODELTEST | `crates/ratchet-modeltest/**`, `crates/ratchet-cli/tests/model_test.rs` |
+| frozen (architect) | `crates/ratchet-core/src/skill.rs`, `crates/ratchet-core/src/types.rs`, `crates/ratchet-cli/src/{main,commands}.rs`, `crates/ratchet-hook/**`, root `Cargo.toml`, this document |
+
+Owners may only add to frozen files, and say so in their report.
+
+Decisions an owner must not change alone:
+
+1. The types in `ratchet_core::skill` and the public signatures in `ratchet_syntax::skill`, `ratchet_io::{plan, skills}`, `ratchet_modeltest` and `lint.rs`. The other owners compile against them. Added by FORMAT, nothing changed: `ratchet_syntax::skill::unknown_scenario_rules` (E001 for a scenario whose `rule:` names no rule of the plan; `load_plan` uses it, lint can), `ratchet_syntax::checks::{parse_rule_text, rule_problems}`, `ratchet_io::plan::{load_sidecar, warm_cache}`, `ratchet_io::git::list_tree`.
+2. Block rules reach every consumer through `plan_io::{load_plan, load_session_plan, load_plan_at, set_rule_level}`. The CLI, the hook, lint and the runner do not parse markdown for rules themselves.
+3. The hook reads rules from the plan cache (section 6) and parses nothing when it is fresh.
+4. Observe mode is `Overrides::force_level` in the sandbox's own state directory (section 8.3). The line that applies it in `load_session_plan` stays when that function moves onto the cache.
+5. The body grammar is not YAML; values are verbatim; only the five listed keys are comma lists.
+6. Lint codes and their numbers, the text line format and both JSON shapes (`version: 1`).
+7. The agent invocations are those of `bench/run.py`.
+8. `crate::commands::example_hit` is the only "does this rule catch this example" used by lint; `run_fixtures` stays the one used by `ratchet test` and `promote`.

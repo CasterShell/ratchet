@@ -1,0 +1,10 @@
+[package]
+name = "ratchet-shell"
+description = "Ratchet shell command lexer (pure)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ratchet-core = { workspace = true }

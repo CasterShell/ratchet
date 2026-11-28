@@ -1,0 +1,1177 @@
+//! Freshness: "tests passed after the last in-scope change", decided from
+//! recorded evidence. OWNER B. Pure.
+
+use std::collections::BTreeMap;
+
+use sha2::{Digest, Sha256};
+
+use crate::artifact::ScopeMatcher;
+use crate::render::{render_template, sanitize};
+use crate::testoutput::{recognise, Capture, OutputVerdict};
+use crate::types::{
+    sort_findings, ChangeSet, FileChange, FileStatus, Finding, HandlerSpec, HookEventName, Kind, Plan, Rule,
+    Operator, SimpleCommand, TestEvidence, TraceFixture, TraceStep,
+};
+
+/// A detected test run inside one command line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestRun {
+    /// The family head that matched, e.g. `pnpm test`.
+    pub family: String,
+    /// The simple command's normalised text.
+    pub command: String,
+    /// Narrowed: a filter flag (`-t`, `-k`, `--filter`, `--grep`, ...) or a
+    /// path/pattern operand after the family words.
+    pub scoped: bool,
+    /// `SimpleCommand::status_masked || SimpleCommand::conditional`: the exit
+    /// status of the command line does not prove that this run passed. The
+    /// last stage of a pipeline is not masked (its status is the
+    /// pipeline's), and neither is any stage after `set -o pipefail`.
+    pub masked: bool,
+    /// Masked as a non-last member of a pipeline (for the message).
+    pub piped: bool,
+    /// `SimpleCommand::conditional`: the command line can exit 0 without
+    /// this run having started, so its output is not read either.
+    pub may_not_run: bool,
+    /// What the rest of the pipeline lets through of this run's output:
+    /// `Tail` when there is no pipe or every later stage keeps the end
+    /// (`tail`, `cat`, `tee`), `Filtered` otherwise.
+    pub capture: Capture,
+}
+
+/// Pipeline stages that pass the end of their input through unchanged.
+const END_KEEPING: [&str; 3] = ["cat", "tail", "tee"];
+
+/// What reaches the captured output of `commands[index]`.
+fn capture_of(commands: &[SimpleCommand], index: usize) -> Capture {
+    let command = &commands[index];
+    if !command.piped {
+        if command.operator_after == Some(Operator::Seq) && index + 1 < commands.len() {
+            return Capture::Filtered;
+        }
+        return Capture::Tail;
+    }
+    let mut at = index;
+    let mut depth = command.depth;
+    while commands[at].operator_after == Some(Operator::Pipe) {
+        at += 1;
+        let Some(next) = commands.get(at) else { return Capture::Filtered };
+        // `tail -f`, `tail -c`, `tail +N` and the like are not plain tails.
+        let plain = next.args.iter().all(|a| {
+            let digits = a.strip_prefix("-n").or_else(|| a.strip_prefix('-')).unwrap_or(a);
+            a == "-n" || a == "-a" || (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()))
+                || (next.program == "tee" && !a.starts_with('-'))
+        });
+        if next.depth > depth || !END_KEEPING.contains(&next.program.as_str()) || !plain {
+            return Capture::Filtered;
+        }
+        depth = next.depth;
+    }
+    // Wrapped (`timeout 60 pnpm test | ...`) or the last stage: the
+    // pipeline could not be followed from here.
+    if at == index {
+        return Capture::Filtered;
+    }
+    // A trailing `; <cmd>` appends output after the pipe (`pnpm test | tail -20; echo ok`).
+    if commands[at].operator_after == Some(Operator::Seq) && at + 1 < commands.len() {
+        return Capture::Filtered;
+    }
+    Capture::Tail
+}
+
+/// Package managers whose scripts may be run as `<pm> run <script>`.
+const PACKAGE_MANAGERS: [&str; 4] = ["bun", "npm", "pnpm", "yarn"];
+
+/// Flags that narrow a run and take a value.
+const SCOPE_VALUE_FLAGS: &[&str] = &[
+    "--cwd",
+    "--deselect",
+    "--dir",
+    "--example",
+    "--exclude",
+    "--filter",
+    "--findRelatedTests",
+    "--grep",
+    "--ignore",
+    "--package",
+    "--prefix",
+    "--project",
+    "--shard",
+    "--since",
+    "--skip",
+    "--test",
+    "--test-name-pattern",
+    "--testNamePattern",
+    "--testPathPattern",
+    "--testPathPatterns",
+    "--bin",
+    "-C",
+    "-F",
+    "-g",
+    "-k",
+    "-m",
+    "-p",
+    "-run",
+    "-t",
+];
+
+/// Flags that narrow a run and take no value.
+const SCOPE_BARE_FLAGS: &[&str] = &[
+    "--bins",
+    "--changed",
+    "--doc",
+    "--last-failed",
+    "--lf",
+    "--lib",
+    "--only",
+    "--only-failures",
+    "--onlyChanged",
+    "--related",
+];
+
+/// Flags that take a value and do not narrow the run. Their value is not an
+/// operand.
+const NEUTRAL_VALUE_FLAGS: &[&str] = &[
+    "--bail",
+    "--color",
+    "--colour",
+    "--config",
+    "--count",
+    "--cov",
+    "--cov-report",
+    "--coverageDirectory",
+    "--durations",
+    "--env",
+    "--environment",
+    "--extra",
+    "--features",
+    "--group",
+    "--hookTimeout",
+    "--jobs",
+    "--junitxml",
+    "--log-level",
+    "--loglevel",
+    "--manifest-path",
+    "--max-workers",
+    "--maxWorkers",
+    "--message-format",
+    "--outputFile",
+    "--parallel",
+    "--pool",
+    "--profile",
+    "--python",
+    "--reporter",
+    "--reporters",
+    "--retries",
+    "--retry",
+    "--seed",
+    "--target",
+    "--target-dir",
+    "--tb",
+    "--test-threads",
+    "--testTimeout",
+    "--timeout",
+    "--with",
+    "-c",
+    "-count",
+    "-coverprofile",
+    "-j",
+    "-n",
+    "-o",
+    "-parallel",
+    "-tags",
+    "-timeout",
+];
+
+fn program_of(word: &str) -> &str {
+    word.rsplit('/').find(|part| !part.is_empty()).unwrap_or(word)
+}
+
+/// What a flag means for the program that received it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlagClass {
+    ScopeValue,
+    ScopeBare,
+    NeutralValue,
+    Other,
+}
+
+fn classify_flag(program: &str, name: &str) -> FlagClass {
+    let package_manager = PACKAGE_MANAGERS.contains(&program);
+    match name {
+        // `--workspace <name>` narrows for package managers; for cargo it is
+        // the whole workspace.
+        "--workspace" | "-w" => {
+            if package_manager {
+                FlagClass::ScopeValue
+            } else {
+                FlagClass::Other
+            }
+        }
+        // cargo: `-F` is `--features`.
+        "-F" if program == "cargo" => FlagClass::NeutralValue,
+        _ if SCOPE_VALUE_FLAGS.contains(&name) => FlagClass::ScopeValue,
+        _ if SCOPE_BARE_FLAGS.contains(&name) => FlagClass::ScopeBare,
+        _ if NEUTRAL_VALUE_FLAGS.contains(&name) => FlagClass::NeutralValue,
+        _ => FlagClass::Other,
+    }
+}
+
+/// Operands that still mean "the whole suite".
+fn whole_suite_operand(program: &str, arg: &str) -> bool {
+    matches!(arg, "." | "./" | "./...") || (program == "vitest" && arg == "run")
+}
+
+/// Whether `command` belongs to `family`; `Some(scoped)` when it does.
+/// A command that only asks for help or the version is not a run.
+fn match_family(command: &SimpleCommand, family: &str) -> Option<bool> {
+    let mut words = family.split_whitespace();
+    let program = program_of(words.next()?);
+    if command.program != program {
+        return None;
+    }
+    if command.args.iter().take_while(|a| *a != "--").any(|a| matches!(a.as_str(), "--help" | "-h" | "--version")) {
+        return None;
+    }
+    let mut family_words: Vec<&str> = words.collect();
+    // Normalise `go test ./...` to family head `go test` (`./...` is still a
+    // whole-suite operand when present in the invocation).
+    if program == "go" && family_words.last() == Some(&"./...") {
+        family_words.pop();
+    }
+    let package_manager = PACKAGE_MANAGERS.contains(&program);
+    let args = &command.args;
+    let mut scoped = false;
+    let mut i = 0;
+    let mut j = 0;
+
+    // The family words, in order, with flags (and `run` / `+toolchain`) allowed before them.
+    while j < family_words.len() {
+        let arg = args.get(i)?.as_str();
+        let alias = package_manager && family_words[j] == "test" && matches!(arg, "t" | "tst");
+        if arg == family_words[j] || alias {
+            i += 1;
+            j += 1;
+        } else if package_manager && j == 0 && matches!(arg, "run" | "run-script") {
+            i += 1;
+        } else if program == "cargo" && j == 0 && arg.starts_with('+') {
+            i += 1;
+        } else if arg.starts_with('-') && arg != "--" {
+            i += consume_flag(program, args, i, &mut scoped);
+        } else {
+            return None;
+        }
+    }
+
+    // Everything after: filter flags and operands narrow the run.
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            i += 1;
+        } else if arg.starts_with('-') {
+            i += consume_flag(program, args, i, &mut scoped);
+        } else {
+            if !whole_suite_operand(program, arg) {
+                scoped = true;
+            }
+            i += 1;
+        }
+    }
+    Some(scoped)
+}
+
+/// Classifies the flag at `args[i]`; returns how many words it takes.
+fn consume_flag(program: &str, args: &[String], i: usize, scoped: &mut bool) -> usize {
+    let arg = args[i].as_str();
+    let (name, has_value) = match arg.split_once('=') {
+        Some((name, _)) => (name, true),
+        None => (arg, false),
+    };
+    let class = classify_flag(program, name);
+    if matches!(class, FlagClass::ScopeValue | FlagClass::ScopeBare) {
+        *scoped = true;
+    }
+    let takes_next = matches!(class, FlagClass::ScopeValue | FlagClass::NeutralValue)
+        && !has_value
+        && args.get(i + 1).is_some_and(|next| !next.starts_with('-'));
+    if takes_next {
+        2
+    } else {
+        1
+    }
+}
+
+/// Fast pre-parse string check: returns `false` when `cmd` cannot possibly
+/// match any supported `Freshness` rule in `plan` (avoiding both full shell
+/// lexing and `tool_response` allocation on non-test commands like `ls` or
+/// `git status`).
+///
+/// Returns `false` immediately when `plan` has no supported `Freshness` rules;
+/// otherwise checks whether any freshness rule's command program basename
+/// appears as a standalone token/path basename inside `cmd`.
+pub fn could_match_any_freshness_command(plan: &Plan, cmd: &str) -> bool {
+    if cmd.is_empty() {
+        return false;
+    }
+    for rule in plan.rules_of(Kind::Freshness) {
+        let Some(spec) = rule.freshness() else { continue };
+        for family in &spec.commands {
+            let Some(first) = family.split_whitespace().next() else { continue };
+            let prog = program_of(first);
+            if prog.is_empty() {
+                continue;
+            }
+            if contains_program_word(cmd, prog) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_program_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn contains_program_word(cmd: &str, prog: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    let plen = prog.len();
+    let mut start = 0;
+    while let Some(rel) = cmd[start..].find(prog) {
+        let idx = start + rel;
+        let end = idx + plen;
+        let before_ok = idx == 0 || !is_program_word_byte(bytes[idx - 1]);
+        let after_ok = end == bytes.len() || !is_program_word_byte(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+        while start < bytes.len() && !cmd.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    false
+}
+
+/// Finds the simple command that belongs to one of the test-command
+/// `families` (each a head such as `pnpm test`; `pnpm run test`,
+/// `pnpm -r test`, `npm test`, `cargo test`, `pytest` style variants of the
+/// same manager and script count as the same family).
+///
+/// When several commands match, the strongest evidence wins: an unmasked
+/// full run before an unmasked scoped run before a masked one; ties go to
+/// the first in source order.
+pub fn classify_test_run(commands: &[SimpleCommand], families: &[String]) -> Option<TestRun> {
+    let mut best: Option<TestRun> = None;
+    for (index, command) in commands.iter().enumerate() {
+        for family in families {
+            let Some(scoped) = match_family(command, family) else { continue };
+            let run = TestRun {
+                family: family.split_whitespace().collect::<Vec<_>>().join(" "),
+                command: command.text.clone(),
+                scoped,
+                masked: command.status_masked || command.conditional,
+                piped: command.piped && command.status_masked,
+                may_not_run: command.conditional,
+                capture: capture_of(commands, index),
+            };
+            let better = best.as_ref().is_none_or(|b| (run.masked, run.scoped) < (b.masked, b.scoped));
+            if better {
+                best = Some(run);
+            }
+            break;
+        }
+    }
+    best
+}
+
+fn digest_of<'a>(files: impl Iterator<Item = &'a FileChange>) -> String {
+    let mut sorted: Vec<&FileChange> = files.collect();
+    if sorted.is_empty() {
+        return String::new();
+    }
+    sorted.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut hasher = Sha256::new();
+    for file in sorted {
+        hasher.update(file.path.as_bytes());
+        hasher.update([0]);
+        // An untracked file and the same file once added hash alike, so
+        // staging or committing after a passing test run keeps the evidence.
+        let status = match file.status {
+            FileStatus::Untracked => FileStatus::Added,
+            other => other,
+        };
+        hasher.update(status.as_str().as_bytes());
+        hasher.update([0]);
+        hasher.update(file.change_hash.as_bytes());
+        hasher.update(b"\n");
+    }
+    let mut out = String::with_capacity(64);
+    for byte in hasher.finalize() {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// Content digest of the changes inside the given globs: lowercase hex
+/// SHA-256 over, for each in-scope file in path order, its path, status and
+/// `change_hash`. Empty `include` means every file. Returns the empty string
+/// when no changed file is in scope.
+pub fn scope_digest(changes: &ChangeSet, include: &[String], exclude: &[String]) -> String {
+    let scope = ScopeMatcher::new(include, exclude);
+    digest_of(changes.files.iter().filter(|f| scope.matches(&f.path)))
+}
+
+/// Builds the evidence record for a finished Bash call, or `None` when the
+/// command line contains no test command of any freshness rule's family.
+/// The exit status alone decides: a masked run proves nothing. See
+/// `evidence_with_output`.
+pub fn evidence_for(
+    plan: &Plan,
+    commands: &[SimpleCommand],
+    success: bool,
+    changes: &ChangeSet,
+    ts: u64,
+) -> Option<TestEvidence> {
+    evidence_with_output(plan, commands, success, &[], changes, ts)
+}
+
+/// `evidence_for`, with the captured output `streams` (stdout, stderr) of
+/// the call.
+///
+/// `success` is true for `PostToolUse`, false for `PostToolUseFailure`.
+/// `digests` gets one entry per supported freshness rule whose family
+/// matched, computed with `scope_digest(changes, rule.when.changed, [])`.
+/// When rules match different commands of the line, the record describes
+/// the first rule's run and is `scoped` / `masked` if any of them is.
+///
+/// A run whose exit status was seen is decided by `success`, as before. For
+/// a masked run that did start (piped, `|| true`, `;`, `&`) on a command
+/// line that exited 0, the output decides (`testoutput::recognise`):
+/// - `Pass`: the record is `inferred_from_output` and counts as a pass;
+/// - `Fail`: the record is a failed run (`success: false`);
+/// - `Unknown`: the record stays masked and proves nothing.
+///
+/// A run that may not have started (`SimpleCommand::conditional`) is never
+/// inferred: the summary could be another command's.
+pub fn evidence_with_output(
+    plan: &Plan,
+    commands: &[SimpleCommand],
+    success: bool,
+    streams: &[&str],
+    changes: &ChangeSet,
+    ts: u64,
+) -> Option<TestEvidence> {
+    let mut evidence: Option<TestEvidence> = None;
+    // Every masked run was inferred as a pass / some masked run was not.
+    let mut inferred = false;
+    let mut unproven = false;
+    for rule in plan.rules_of(Kind::Freshness) {
+        let Some(spec) = rule.freshness() else { continue };
+        let Some(run) = classify_test_run(commands, &spec.commands) else { continue };
+        let digest = scope_digest(changes, &spec.changed, &[]);
+        let mut failed = false;
+        if run.masked {
+            let verdict = if success && !run.may_not_run && !streams.is_empty() {
+                recognise(streams, run.capture)
+            } else {
+                OutputVerdict::Unknown
+            };
+            match verdict {
+                OutputVerdict::Pass => inferred = true,
+                OutputVerdict::Fail => failed = true,
+                OutputVerdict::Unknown => unproven = true,
+            }
+        }
+        match &mut evidence {
+            Some(e) => {
+                e.scoped |= run.scoped;
+                e.masked |= run.masked;
+                e.piped |= run.piped;
+                e.success &= !failed;
+                e.digests.insert(rule.id.clone(), digest);
+            }
+            None => {
+                let mut digests = BTreeMap::new();
+                digests.insert(rule.id.clone(), digest);
+                evidence = Some(TestEvidence {
+                    ts,
+                    command: run.command,
+                    family: run.family,
+                    success: success && !failed,
+                    scoped: run.scoped,
+                    masked: run.masked,
+                    piped: run.piped,
+                    inferred_from_output: false,
+                    head: changes.head.clone(),
+                    digests,
+                });
+            }
+        }
+    }
+    if let Some(e) = &mut evidence {
+        e.inferred_from_output = inferred && !unproven && e.success;
+    }
+    evidence
+}
+
+/// Up to 3 paths, the session's own files first, then `and N more`.
+fn stale_files(in_scope: &[&FileChange]) -> String {
+    let mut ordered: Vec<&FileChange> = in_scope.to_vec();
+    ordered.sort_by(|a, b| (a.pre_session, &a.path).cmp(&(b.pre_session, &b.path)));
+    let mut names: Vec<String> = ordered.iter().take(3).map(|f| f.path.clone()).collect();
+    if ordered.len() > names.len() {
+        names.push(format!("and {} more", ordered.len() - names.len()));
+    }
+    names.join(", ")
+}
+
+/// Evaluates every supported freshness rule (all levels).
+///
+/// A rule yields a finding when in-scope files changed (digest non-empty)
+/// and no evidence with `proves(accept_scoped)` carries the same digest for
+/// that rule. Changes that are only `pre_session` files yield nothing.
+/// `{{stale_files}}` lists up to 3 in-scope changed paths. When the latest
+/// evidence for the rule was a passing scoped run of the current changes,
+/// the message is the plan's scoped form: "the last run was `<cmd>`, which
+/// ran only part of the suite. Run `<family>`." Sorted with `sort_findings`.
+pub fn evaluate_freshness(plan: &Plan, changes: &ChangeSet, evidence: &[TestEvidence]) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for rule in plan.rules_of(Kind::Freshness) {
+        let Some(spec) = rule.freshness() else { continue };
+        let scope = ScopeMatcher::new(&spec.changed, &[]);
+        let in_scope: Vec<&FileChange> = changes.files.iter().filter(|f| scope.matches(&f.path)).collect();
+        if in_scope.is_empty() || in_scope.iter().all(|f| f.pre_session) {
+            continue;
+        }
+        let digest = digest_of(in_scope.iter().copied());
+        let current = |e: &&TestEvidence| e.digests.get(&rule.id) == Some(&digest);
+        if evidence.iter().filter(current).any(|e| e.proves(spec.accept_scoped)) {
+            continue;
+        }
+
+        let files = stale_files(&in_scope);
+        let family = spec.commands.first().cloned().unwrap_or_default();
+        let latest = evidence.iter().rev().find(|e| e.digests.contains_key(&rule.id));
+        // The agent did run the tests on this content, and either they failed
+        // or the form proves nothing: say which, rather than claiming files
+        // changed after the last passing run.
+        let failed_current = latest.filter(current).filter(|e| !e.success);
+        let unproven = latest.filter(current).filter(|e| e.success && !e.proves(spec.accept_scoped));
+        let (message, fix) = match (failed_current, unproven) {
+            (Some(run), _) => {
+                let full = if run.family.is_empty() { family.clone() } else { run.family.clone() };
+                let ran = sanitize(&run.command).replace('`', "'");
+                let full = sanitize(&full).replace('`', "'");
+                let message = format!(
+                    "the last `{ran}` run failed. Fix the failing tests and re-run `{full}` until it passes."
+                );
+                (message, None)
+            }
+            (None, Some(run)) => {
+                let full = if run.family.is_empty() { family.clone() } else { run.family.clone() };
+                let ran = sanitize(&run.command).replace('`', "'");
+                let full = sanitize(&full).replace('`', "'");
+                let masked = run.masked && !run.inferred_from_output;
+                let message = if masked && run.piped {
+                    format!(
+                        "the last `{ran}` run was piped into another command, so its exit status was not seen, and the output that came through did not show a complete passing summary. Run `{full}` on its own, or keep the whole summary line with its failure count (`{full} 2>&1 | tail -20`)."
+                    )
+                } else if masked {
+                    format!(
+                        "the last `{ran}` run did not decide the exit status of its command line (`|| true`, `;`, `&` or a conditional), and its output did not show a complete passing summary. Run `{full}` on its own, as the last command of the line."
+                    )
+                } else {
+                    format!("the last run was `{ran}`, which ran only part of the suite. Run `{full}`.")
+                };
+                (message, None)
+            }
+            (None, None) => {
+                let mut vars: BTreeMap<&str, String> = BTreeMap::new();
+                vars.insert("stale_files", files.clone());
+                vars.insert("command", family);
+                if let Some(first) = in_scope.first() {
+                    vars.insert("file", first.path.clone());
+                }
+                (
+                    render_template(&rule.message, &vars),
+                    rule.fix.as_deref().map(|fix| render_template(fix, &vars)),
+                )
+            }
+        };
+        out.push(Finding {
+            rule_id: rule.id.clone(),
+            kind: Kind::Freshness,
+            level: rule.level,
+            message,
+            fix,
+            source: rule.from.source.clone(),
+            source_line: rule.from.line,
+            quote: rule.from.quote.clone(),
+            path: None,
+            line: None,
+            observed: Some(files),
+            heuristic: false,
+        });
+    }
+    sort_findings(&mut out);
+    out
+}
+
+/// Runs one trace fixture against a freshness rule with a simulated change
+/// set (each `edit` changes the file's `change_hash`; each `run` is lexed by
+/// the caller-provided `lex` function). Returns true when the final `stop`
+/// reports a finding (so `Expect::Fail` is expected). A trace without a
+/// `stop` step is evaluated at its end. Used by `ratchet test`.
+pub fn trace_fails(
+    rule: &Rule,
+    fixture: &TraceFixture,
+    lex: &dyn Fn(&str) -> Vec<SimpleCommand>,
+) -> bool {
+    let plan = Plan { version: crate::types::SCHEMA_VERSION, rules: vec![rule.clone()], source_hash: String::new() };
+    let mut edits: BTreeMap<String, u64> = BTreeMap::new();
+    let mut evidence: Vec<TestEvidence> = Vec::new();
+    let mut verdict: Option<bool> = None;
+    let snapshot = |edits: &BTreeMap<String, u64>| ChangeSet {
+        base: String::from("base"),
+        head: String::from("base"),
+        files: edits
+            .iter()
+            .map(|(path, n)| FileChange {
+                path: path.clone(),
+                status: FileStatus::Modified,
+                old_path: None,
+                lines: Vec::new(),
+                change_hash: n.to_string(),
+                pre_session: false,
+                binary: false,
+            })
+            .collect(),
+    };
+    for (ts, step) in fixture.trace.iter().enumerate() {
+        match step {
+            TraceStep::Edit { path } => {
+                *edits.entry(path.clone()).or_insert(0) += 1;
+                verdict = None;
+            }
+            TraceStep::Run { command, exit } => {
+                let commands = lex(command);
+                if let Some(e) = evidence_for(&plan, &commands, *exit == 0, &snapshot(&edits), ts as u64) {
+                    evidence.push(e);
+                }
+                verdict = None;
+            }
+            TraceStep::Stop => {
+                verdict = Some(!evaluate_freshness(&plan, &snapshot(&edits), &evidence).is_empty());
+            }
+        }
+    }
+    verdict.unwrap_or_else(|| !evaluate_freshness(&plan, &snapshot(&edits), &evidence).is_empty())
+}
+
+/// The evidence handlers the hooks block needs: when the plan has any
+/// supported freshness rule with a command family, one unfiltered
+/// `PostToolUse` and one unfiltered `PostToolUseFailure` handler with
+/// `matcher: "Bash"`, `if_filter: None`, `timeout_secs` 2, `is_async` false.
+/// Unfiltered so compound, env-prefixed, `cd &&`, and wrapper-launched test
+/// runs always record evidence (`record_evidence` fast-paths without
+/// spawning `git` when no test family matches).
+/// Empty when the plan has no freshness rule. Sorted and deduplicated.
+pub fn evidence_handlers(plan: &Plan) -> Vec<HandlerSpec> {
+    let has_commands = plan
+        .rules_of(Kind::Freshness)
+        .filter_map(|r| r.freshness())
+        .any(|spec| spec.commands.iter().any(|f| f.split_whitespace().next().is_some()));
+    if !has_commands {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(2);
+    for event in [HookEventName::PostToolUse, HookEventName::PostToolUseFailure] {
+        out.push(HandlerSpec {
+            event,
+            matcher: Some(String::from("Bash")),
+            if_filter: None,
+            is_async: false,
+            timeout_secs: 2,
+        });
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{Expect, Fixtures, FreshnessSpec, Level, Provenance, RuleSpec, Scope};
+
+    /// A stand-in for the shell lexer: whitespace words, `&&`, `||`, `;`
+    /// and `|` between simple commands.
+    fn lex(line: &str) -> Vec<SimpleCommand> {
+        let mut out: Vec<SimpleCommand> = Vec::new();
+        let mut words: Vec<&str> = Vec::new();
+        let mut tokens: Vec<&str> = line.split_whitespace().collect();
+        tokens.push(";");
+        let last = tokens.len() - 1;
+        for (n, token) in tokens.iter().enumerate() {
+            if !matches!(*token, "&&" | "||" | ";" | "|") {
+                words.push(token);
+                continue;
+            }
+            if let Some((program, args)) = words.split_first() {
+                out.push(SimpleCommand {
+                    program: program_of(program).to_owned(),
+                    program_raw: program.to_string(),
+                    args: args.iter().map(|s| s.to_string()).collect(),
+                    text: words.join(" "),
+                    piped: *token == "|",
+                    operator_after: match *token {
+                        "|" => Some(Operator::Pipe),
+                        "||" => Some(Operator::Or),
+                        "&&" => Some(Operator::And),
+                        _ if n != last => Some(Operator::Seq),
+                        _ => None,
+                    },
+                    status_masked: n != last && *token != "&&",
+                    ..SimpleCommand::default()
+                });
+            }
+            words.clear();
+        }
+        // The command after a pipe reads a pipe.
+        for i in 1..out.len() {
+            if out[i - 1].piped {
+                out[i].piped = true;
+            }
+        }
+        out
+    }
+
+    fn families(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn classify(line: &str, list: &[&str]) -> Option<TestRun> {
+        classify_test_run(&lex(line), &families(list))
+    }
+
+    fn rule(id: &str, level: Level, accept_scoped: bool) -> Rule {
+        Rule {
+            id: id.into(),
+            kind: Kind::Freshness,
+            level,
+            from: Provenance { source: "SKILL.md".into(), quote: "tests must pass".into(), line: Some(19) },
+            scope: Scope { paths: vec!["services/**/*.ts".into()], exclude: vec![] },
+            message: "services/ changed after the last passing `pnpm test` ({{stale_files}}). Run `pnpm test`, fix failures, then finish.".into(),
+            fix: None,
+            spec: RuleSpec::Freshness(FreshnessSpec {
+                changed: vec!["services/**/*.ts".into()],
+                commands: vec!["pnpm test".into()],
+                accept_scoped,
+            }),
+            tests: Fixtures::None,
+            demote_reason: None,
+            max_level: None,
+        }
+    }
+
+    fn plan(rules: Vec<Rule>) -> Plan {
+        Plan { version: 1, rules, source_hash: String::new() }
+    }
+
+    fn file(path: &str, hash: &str) -> FileChange {
+        FileChange {
+            path: path.into(),
+            status: FileStatus::Modified,
+            old_path: None,
+            lines: vec![],
+            change_hash: hash.into(),
+            pre_session: false,
+            binary: false,
+        }
+    }
+
+    fn changes(files: Vec<FileChange>) -> ChangeSet {
+        ChangeSet { base: "b".into(), head: "h".into(), files }
+    }
+
+    #[test]
+    fn family_variants() {
+        for line in ["pnpm test", "pnpm run test", "pnpm -r test", "/usr/local/bin/pnpm t", "cd x && pnpm test", "pnpm test --reporter dot"] {
+            let run = classify(line, &["pnpm test"]).unwrap_or_else(|| panic!("{line}"));
+            assert_eq!((run.family.as_str(), run.scoped, run.masked), ("pnpm test", false, false), "{line}");
+        }
+        for line in ["npm test", "pnpm install", "pnpm test:unit", "echo pnpm test", "pnpm exec vitest", "pnpm"] {
+            assert_eq!(classify(line, &["pnpm test"]), None, "{line}");
+        }
+        assert!(classify("cargo test --workspace -j 2", &["cargo test"]).is_some_and(|r| !r.scoped));
+        assert!(classify("go test ./...", &["go test"]).is_some_and(|r| !r.scoped));
+        assert!(classify("pytest -q", &["pytest"]).is_some_and(|r| !r.scoped));
+        assert!(classify("vitest run", &["vitest"]).is_some_and(|r| !r.scoped));
+        assert!(classify("python -m pytest", &["python -m pytest"]).is_some_and(|r| !r.scoped));
+        assert_eq!(classify("pnpm test", &["pnpm test"]).unwrap().command, "pnpm test");
+    }
+
+    #[test]
+    fn scoped_runs() {
+        for (line, family) in [
+            ("pnpm test -t invoice", "pnpm test"),
+            ("pnpm test src/a.test.ts", "pnpm test"),
+            ("pnpm --filter api test", "pnpm test"),
+            ("pnpm -C services/api test", "pnpm test"),
+            ("pnpm test -- --grep=clock", "pnpm test"),
+            ("cargo test -p ratchet-core", "cargo test"),
+            ("cargo test parses_checks", "cargo test"),
+            ("pytest tests/test_a.py", "pytest"),
+            ("pytest -k clock", "pytest"),
+            ("go test ./pkg/a", "go test"),
+            ("go test -run TestA ./...", "go test"),
+            ("npm test --workspace api", "npm test"),
+        ] {
+            let run = classify(line, &[family]).unwrap_or_else(|| panic!("{line}"));
+            assert!(run.scoped, "{line}");
+        }
+    }
+
+    #[test]
+    fn masked_runs_and_strongest_wins() {
+        assert!(classify("pnpm test || true", &["pnpm test"]).unwrap().masked);
+        assert!(classify("pnpm test ; true", &["pnpm test"]).unwrap().masked);
+        assert!(classify("pnpm test | tee out.log", &["pnpm test"]).unwrap().masked);
+        assert!(!classify("pnpm build && pnpm test", &["pnpm test"]).unwrap().masked);
+        let run = classify("pnpm test -t a && pnpm test", &["pnpm test"]).unwrap();
+        assert!(!run.scoped && !run.masked);
+        let run = classify("pnpm test || true && pnpm test -t a", &["pnpm test"]).unwrap();
+        assert!(run.scoped && !run.masked);
+    }
+
+    #[test]
+    fn digest_depends_on_scope_and_content() {
+        let a = changes(vec![file("services/a.ts", "1"), file("README.md", "1")]);
+        let globs = families(&["services/**/*.ts"]);
+        let d = scope_digest(&a, &globs, &[]);
+        assert_eq!(d.len(), 64);
+        assert_eq!(scope_digest(&a, &families(&["web/**"]), &[]), "");
+        assert_eq!(scope_digest(&a, &globs, &globs), "");
+        assert_ne!(scope_digest(&a, &[], &[]), d);
+        // Out-of-scope edits do not move the digest; in-scope edits do.
+        let b = changes(vec![file("services/a.ts", "1"), file("README.md", "2")]);
+        assert_eq!(scope_digest(&b, &globs, &[]), d);
+        let c = changes(vec![file("services/a.ts", "2"), file("README.md", "1")]);
+        assert_ne!(scope_digest(&c, &globs, &[]), d);
+        // File order does not matter.
+        let reversed = changes(vec![file("README.md", "1"), file("services/a.ts", "1")]);
+        assert_eq!(scope_digest(&reversed, &[], &[]), scope_digest(&a, &[], &[]));
+        assert_eq!(scope_digest(&ChangeSet::default(), &[], &[]), "");
+    }
+
+    #[test]
+    fn fresh_stale_and_not_proven() {
+        let p = plan(vec![rule("tests-fresh", Level::Enforce, false)]);
+        let before = changes(vec![file("services/api/src/a.ts", "1")]);
+
+        // Not proven: no evidence at all.
+        let found = evaluate_freshness(&p, &before, &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0].message,
+            "services/ changed after the last passing `pnpm test` (services/api/src/a.ts). Run `pnpm test`, fix failures, then finish."
+        );
+        assert_eq!((found[0].kind, found[0].level), (Kind::Freshness, Level::Enforce));
+
+        // Fresh: a passing full run of the current content.
+        let pass = evidence_for(&p, &lex("pnpm test"), true, &before, 1).unwrap();
+        assert_eq!(pass.head, "h");
+        assert!(pass.digests.contains_key("tests-fresh"));
+        assert!(evaluate_freshness(&p, &before, std::slice::from_ref(&pass)).is_empty());
+
+        // Stale: an in-scope edit after the run.
+        let after = changes(vec![file("services/api/src/a.ts", "2")]);
+        assert_eq!(evaluate_freshness(&p, &after, std::slice::from_ref(&pass)).len(), 1);
+
+        // Not proven: failed, masked or piped runs.
+        let failed = evidence_for(&p, &lex("pnpm test"), false, &before, 2).unwrap();
+        assert_eq!(evaluate_freshness(&p, &before, &[failed]).len(), 1);
+        let masked = evidence_for(&p, &lex("pnpm test || true"), true, &before, 3).unwrap();
+        assert!(masked.masked);
+        assert_eq!(evaluate_freshness(&p, &before, &[masked]).len(), 1);
+
+        // Nothing in scope changed, or only pre-session work: nothing to say.
+        assert!(evaluate_freshness(&p, &changes(vec![file("README.md", "1")]), &[]).is_empty());
+        let mut old = file("services/api/src/a.ts", "1");
+        old.pre_session = true;
+        assert!(evaluate_freshness(&p, &changes(vec![old]), &[]).is_empty());
+
+        // A command line without a test command leaves no evidence.
+        assert_eq!(evidence_for(&p, &lex("pnpm build"), true, &before, 4), None);
+    }
+
+    #[test]
+    fn scoped_run_has_its_own_message() {
+        let strict = plan(vec![rule("tests-fresh", Level::Enforce, false)]);
+        let current = changes(vec![file("services/api/src/a.ts", "1")]);
+        let scoped = evidence_for(&strict, &lex("pnpm test -t invoice"), true, &current, 1).unwrap();
+        assert!(scoped.scoped);
+        let found = evaluate_freshness(&strict, &current, std::slice::from_ref(&scoped));
+        assert_eq!(
+            found[0].message,
+            "the last run was `pnpm test -t invoice`, which ran only part of the suite. Run `pnpm test`."
+        );
+        let lenient = plan(vec![rule("tests-fresh", Level::Enforce, true)]);
+        assert!(evaluate_freshness(&lenient, &current, &[scoped]).is_empty());
+    }
+
+    /// Review finding: a piped run blocked with the generic "files changed"
+    /// text right after the agent had run the tests.
+    #[test]
+    fn masked_run_has_its_own_message() {
+        let p = plan(vec![rule("tests-fresh", Level::Enforce, false)]);
+        let current = changes(vec![file("services/api/src/a.ts", "1")]);
+        let piped = evidence_for(&p, &lex("pnpm test | tail -5"), true, &current, 1).unwrap();
+        assert!(piped.masked && piped.piped);
+        let found = evaluate_freshness(&p, &current, std::slice::from_ref(&piped));
+        assert_eq!(
+            found[0].message,
+            "the last `pnpm test` run was piped into another command, so its exit status was not seen, and the output that came through did not show a complete passing summary. Run `pnpm test` on its own, or keep the whole summary line with its failure count (`pnpm test 2>&1 | tail -20`)."
+        );
+        let masked = evidence_for(&p, &lex("pnpm test || true"), true, &current, 2).unwrap();
+        assert!(masked.masked && !masked.piped);
+        let found = evaluate_freshness(&p, &current, &[piped, masked]);
+        assert!(found[0].message.contains("did not decide the exit status"), "{}", found[0].message);
+        // After another edit the old run says nothing about the new content.
+        let later = changes(vec![file("services/api/src/a.ts", "2")]);
+        let piped = evidence_for(&p, &lex("pnpm test | tail -5"), true, &current, 1).unwrap();
+        assert!(evaluate_freshness(&p, &later, &[piped])[0].message.starts_with("services/ changed after"));
+    }
+
+    const NODE_PASS: &str = "ℹ tests 9\nℹ suites 0\nℹ pass 9\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 71\n";
+
+    /// Live finding: 8 of 8 sessions were blocked after `pnpm test 2>&1 |
+    /// tail -15` had shown a passing summary.
+    #[test]
+    fn a_piped_run_is_decided_by_its_output() {
+        let p = plan(vec![rule("tests-fresh", Level::Enforce, false)]);
+        let current = changes(vec![file("services/api/src/a.ts", "1")]);
+        let with = |line: &str, ok: bool, streams: &[&str]| {
+            evidence_with_output(&p, &lex(line), ok, streams, &current, 1).unwrap()
+        };
+        let open = |e: &TestEvidence| !evaluate_freshness(&p, &current, std::slice::from_ref(e)).is_empty();
+
+        // Pass: evidence, recorded as inferred.
+        let pass = with("pnpm test | tail -15", true, &[NODE_PASS, ""]);
+        assert!(pass.success && pass.masked && pass.piped && pass.inferred_from_output);
+        assert!(pass.proves(false) && !open(&pass));
+        assert!(!open(&with("pnpm test | grep -E pass|fail", true, &["ℹ pass 9\nℹ fail 0"])));
+        assert!(!open(&with("pnpm test || true", true, &[NODE_PASS])));
+        assert!(!open(&with("pnpm test ; echo done", true, &[NODE_PASS, ""])));
+
+        // Fail: a failed run, with the tailored failure message.
+        let failed = with("pnpm test | tail -15", true, &["ℹ pass 8\nℹ fail 1\n"]);
+        assert!(!failed.success && !failed.inferred_from_output && !failed.proves(true));
+        let msg = &evaluate_freshness(&p, &current, &[failed])[0].message;
+        assert!(msg.starts_with("the last `pnpm test` run failed."), "{msg}");
+        assert!(open(&with("pnpm test || true", true, &[NODE_PASS, " ELIFECYCLE  Test failed."])));
+
+        // Unknown: as before, with the reason and the way out.
+        let unknown = with("pnpm test | grep pass", true, &["ℹ pass 9\n"]);
+        assert!(unknown.success && unknown.masked && !unknown.inferred_from_output && !unknown.proves(true));
+        let message = &evaluate_freshness(&p, &current, &[unknown])[0].message;
+        assert!(message.contains("did not show a complete passing summary. Run `pnpm test` on its own"), "{message}");
+        assert!(open(&with("pnpm test | tail -5", true, &["ok", ""])));
+        assert!(open(&with("pnpm test | tail -5", true, &[])));
+        assert!(open(&with("pnpm test || true", true, &["ok"])));
+
+        // What the filter lets through matters for runners that print a
+        // failure on another line than a pass.
+        let cargo = plan(vec![{
+            let mut r = rule("tests-fresh", Level::Enforce, false);
+            r.spec = RuleSpec::Freshness(FreshnessSpec {
+                changed: vec!["services/**".into()],
+                commands: vec!["cargo test".into()],
+                accept_scoped: false,
+            });
+            r
+        }]);
+        let result = "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s";
+        let cargo_run = |line: &str| evidence_with_output(&cargo, &lex(line), true, &[result], &current, 1).unwrap();
+        assert!(cargo_run("cargo test | tail -3").inferred_from_output);
+        assert!(cargo_run("cargo test | tee out.log | tail -n 3").inferred_from_output);
+        assert!(!cargo_run("cargo test | grep ok").inferred_from_output);
+        assert!(!cargo_run("cargo test | head -3").inferred_from_output);
+        assert!(!cargo_run("cargo test | tail -f").inferred_from_output);
+        assert!(!cargo_run("cargo test | tail -3 | grep ok").inferred_from_output);
+
+        // The exit status still decides wherever it was seen.
+        let plain = with("pnpm test", true, &["ℹ pass 8\nℹ fail 1\n"]);
+        assert!(plain.proves(false) && !plain.inferred_from_output);
+        assert!(!with("pnpm test | tail -15", false, &[NODE_PASS]).proves(true));
+        // A run that may not have started is not inferred, and a filtered
+        // run stays scoped.
+        let mut commands = lex("pnpm test | tail -15");
+        commands[0].conditional = true;
+        assert!(!evidence_with_output(&p, &commands, true, &[NODE_PASS], &current, 1).unwrap().proves(true));
+        let scoped = with("pnpm test --test-name-pattern invoice | tail -15", true, &[NODE_PASS]);
+        assert!(scoped.scoped && scoped.inferred_from_output && !scoped.proves(false) && scoped.proves(true));
+        assert_eq!(
+            evaluate_freshness(&p, &current, &[scoped])[0].message,
+            "the last run was `pnpm test --test-name-pattern invoice`, which ran only part of the suite. Run `pnpm test`."
+        );
+    }
+
+    #[test]
+    fn last_pipeline_stage_and_conditionals() {
+        // The last stage decides the pipeline's status.
+        let run = classify("yes | pnpm test", &["pnpm test"]).unwrap();
+        assert!(!run.masked);
+        // A conditional command may not have run at all.
+        let mut commands = lex("pnpm test");
+        commands[0].conditional = true;
+        assert!(classify_test_run(&commands, &families(&["pnpm test"])).unwrap().masked);
+        // Help and version output is not a run.
+        assert_eq!(classify("pnpm test --help", &["pnpm test"]), None);
+        assert_eq!(classify("cargo test -h", &["cargo test"]), None);
+        assert_eq!(classify("pytest --version", &["pytest"]), None);
+        // `--bail 1` is a flag value, not a path operand.
+        assert!(!classify("pnpm test --bail 1", &["pnpm test"]).unwrap().scoped);
+    }
+
+    #[test]
+    fn stale_files_are_listed_up_to_three() {
+        let p = plan(vec![rule("tests-fresh", Level::Warn, false)]);
+        let many = changes((0..5).map(|i| file(&format!("services/f{i}.ts"), "1")).collect());
+        let found = evaluate_freshness(&p, &many, &[]);
+        assert!(found[0].message.contains("(services/f0.ts, services/f1.ts, services/f2.ts, and 2 more)"));
+    }
+
+    #[test]
+    fn trace_fixtures() {
+        let r = rule("tests-fresh", Level::Warn, false);
+        let edit = || TraceStep::Edit { path: "services/api/src/a.ts".into() };
+        let run = |command: &str, exit: i32| TraceStep::Run { command: command.into(), exit };
+        let fails = |trace: Vec<TraceStep>| trace_fails(&r, &TraceFixture { trace, expect: Expect::Pass }, &lex);
+        assert!(!fails(vec![edit(), run("pnpm test", 0), TraceStep::Stop]));
+        assert!(fails(vec![run("pnpm test", 0), edit(), TraceStep::Stop]));
+        assert!(fails(vec![edit(), run("pnpm test || true", 0), TraceStep::Stop]));
+        assert!(fails(vec![edit(), run("pnpm test", 1), TraceStep::Stop]));
+        assert!(fails(vec![edit(), run("pnpm test", 0), edit(), TraceStep::Stop]));
+        assert!(!fails(vec![TraceStep::Edit { path: "README.md".into() }, TraceStep::Stop]));
+        assert!(fails(vec![edit()]));
+    }
+
+    #[test]
+    fn failed_run_has_tailored_message() {
+        let p = plan(vec![rule("tests-fresh", Level::Enforce, false)]);
+        let current = changes(vec![file("services/api/src/a.ts", "1")]);
+        let failed = evidence_for(&p, &lex("pnpm test"), false, &current, 1).unwrap();
+        let found = evaluate_freshness(&p, &current, std::slice::from_ref(&failed));
+        assert_eq!(
+            found[0].message,
+            "the last `pnpm test` run failed. Fix the failing tests and re-run `pnpm test` until it passes."
+        );
+        // After a subsequent edit, the message reverts to the stale-files form.
+        let later = changes(vec![file("services/api/src/a.ts", "2")]);
+        assert!(evaluate_freshness(&p, &later, &[failed])[0].message.starts_with("services/ changed after"));
+    }
+
+    #[test]
+    fn handlers_unfiltered_for_freshness_rules() {
+        let mut second = rule("py-fresh", Level::Shadow, false);
+        second.spec = RuleSpec::Freshness(FreshnessSpec {
+            changed: vec!["**/*.py".into()],
+            commands: vec!["pytest".into(), "pnpm run test".into()],
+            accept_scoped: false,
+        });
+        let handlers = evidence_handlers(&plan(vec![rule("tests-fresh", Level::Warn, false), second]));
+        let got: Vec<(HookEventName, Option<&str>)> =
+            handlers.iter().map(|h| (h.event, h.if_filter.as_deref())).collect();
+        assert_eq!(
+            got,
+            vec![
+                (HookEventName::PostToolUse, None),
+                (HookEventName::PostToolUseFailure, None),
+            ]
+        );
+        assert!(handlers.iter().all(|h| h.matcher.as_deref() == Some("Bash") && !h.is_async && h.timeout_secs == 2));
+        assert!(evidence_handlers(&Plan::default()).is_empty());
+    }
+
+    #[test]
+    fn go_cargo_toolchain_uv_flags_and_trailing_seq_capture() {
+        // `go test ./...` family normalises head to `go test`.
+        assert!(classify("go test ./...", &["go test ./..."]).is_some_and(|r| !r.scoped));
+        assert!(classify("go test", &["go test ./..."]).is_some_and(|r| !r.scoped));
+        assert!(classify("go test ./pkg/a", &["go test ./..."]).is_some_and(|r| r.scoped));
+        assert!(classify("go test -count 1 ./...", &["go test ./..."]).is_some_and(|r| !r.scoped));
+        assert!(classify("go test -tags integration -parallel 4 -coverprofile cov.out ./...", &["go test ./..."]).is_some_and(|r| !r.scoped));
+
+        // `cargo +toolchain test` skips `+toolchain`.
+        assert!(classify("cargo +nightly test", &["cargo test"]).is_some_and(|r| !r.scoped));
+        assert!(classify("cargo +nightly test -p ratchet-core", &["cargo test"]).is_some_and(|r| r.scoped));
+
+        // `uv run <flags> pytest` recognises uv neutral value flags.
+        for line in [
+            "uv run --extra dev pytest",
+            "uv run --group test pytest",
+            "uv run --python 3.12 pytest",
+            "uv run --with pytest-cov pytest",
+        ] {
+            let run = classify(line, &["uv run pytest"]).unwrap_or_else(|| panic!("{line}"));
+            assert!(!run.scoped, "{line}");
+        }
+
+        // `pnpm test | tail -20; echo ok` has trailing `;` so capture is Filtered, not Tail.
+        let run = classify("pnpm test | tail -20 ; echo ok", &["pnpm test"]).unwrap();
+        assert_eq!(run.capture, Capture::Filtered);
+        let run = classify("pnpm test | tail -20", &["pnpm test"]).unwrap();
+        assert_eq!(run.capture, Capture::Tail);
+    }
+
+    #[test]
+    fn could_match_any_freshness_command_fast_prefilter() {
+        // Empty plan -> always false.
+        assert!(!could_match_any_freshness_command(&Plan::default(), "pnpm test"));
+
+        let pnpm_plan = plan(vec![rule("tests-fresh", Level::Enforce, false)]);
+        for hit in [
+            "pnpm test",
+            "pnpm run test",
+            "pnpm -r test",
+            "/usr/local/bin/pnpm t",
+            "cd x && pnpm test | tail -20",
+            "sh -c 'pnpm test'",
+            "HUSKY=0 pnpm test",
+            "pnpm install",
+        ] {
+            assert!(could_match_any_freshness_command(&pnpm_plan, hit), "expected true for {hit:?}");
+        }
+        for miss in ["", "ls -la", "git status", "npm test", "mypnpm test", "pnpmx test", "echo hello"] {
+            assert!(!could_match_any_freshness_command(&pnpm_plan, miss), "expected false for {miss:?}");
+        }
+
+        // Short program name (`go`) must not false-hit inside words like `cargo`, `good`, `mongo`, `log`.
+        let mut go_rule = rule("go-fresh", Level::Enforce, false);
+        go_rule.spec = RuleSpec::Freshness(FreshnessSpec {
+            changed: vec!["**/*.go".into()],
+            commands: vec!["go test ./...".into()],
+            accept_scoped: false,
+        });
+        let go_plan = plan(vec![go_rule]);
+        for hit in ["go test ./...", "/usr/local/go/bin/go test", "cd pkg && go test", "sh -c 'go test'"] {
+            assert!(could_match_any_freshness_command(&go_plan, hit), "expected true for {hit:?}");
+        }
+        for miss in ["cargo test", "git log -n 5", "echo good", "mongodb"] {
+            assert!(!could_match_any_freshness_command(&go_plan, miss), "expected false for {miss:?}");
+        }
+
+        // Path-prefixed family head extracts basename (`pytest`).
+        let mut py_rule = rule("py-fresh", Level::Warn, false);
+        py_rule.spec = RuleSpec::Freshness(FreshnessSpec {
+            changed: vec!["**/*.py".into()],
+            commands: vec!["/usr/local/bin/pytest".into()],
+            accept_scoped: false,
+        });
+        let py_plan = plan(vec![py_rule]);
+        assert!(could_match_any_freshness_command(&py_plan, "pytest -q"));
+        assert!(!could_match_any_freshness_command(&py_plan, "ls -la"));
+    }
+}

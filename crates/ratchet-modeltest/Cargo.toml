@@ -1,0 +1,16 @@
+[package]
+name = "ratchet-modeltest"
+description = "Ratchet model tests: runs scenarios against real agents in sandboxes and reports which rules held."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ratchet-core = { workspace = true }
+ratchet-syntax = { workspace = true }
+ratchet-io = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml_ng = { workspace = true }
+anyhow = { workspace = true }

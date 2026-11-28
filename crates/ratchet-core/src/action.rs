@@ -1,0 +1,2287 @@
+//! Action rules: matching tool calls before they run. OWNER A.
+//!
+//! Pure. The hook passes the Bash command already lexed by `ratchet-shell`
+//! and write paths already made repo-relative.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
+
+use globset::{GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
+use regex::{Regex, RegexBuilder};
+
+use crate::render;
+use crate::types::{
+    ActionMatch, ActionSpec, Decision, Finding, HandlerSpec, HookEventName, Kind, Level, Plan, Rule, SimpleCommand,
+    WRITE_TOOLS,
+};
+
+/// A tool gets one handler per pattern up to this many, then a single
+/// handler with no `if`.
+const MAX_HANDLERS_PER_TOOL: usize = 40;
+
+/// Programs that run another command line. The harness `if` filter matches
+/// only the first word of a Bash call, so `sh -c 'npm i'` or `env X=1 npm i`
+/// would never start Ratchet from a `Bash(npm *)` filter alone. When any
+/// program rule exists, one handler per wrapper is registered as well; those
+/// handlers do the full match (no `--pattern`). Found in a live session.
+pub const WRAPPER_PROGRAMS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ash",
+    "ksh",
+    "eval",
+    "find",
+    "env",
+    "sudo",
+    "doas",
+    "xargs",
+    "command",
+    "exec",
+    "nohup",
+    "time",
+    "timeout",
+    "nice",
+    "ionice",
+    "stdbuf",
+    "setsid",
+    "builtin",
+    "watch",
+    "chronic",
+    "caffeinate",
+];
+/// Compiled regex size cap (bytes); a larger pattern skips its rule.
+const REGEX_SIZE_LIMIT: usize = 1 << 20;
+
+/// Global options that take a separate value, per program: they are skipped
+/// when looking for the subcommand (`git -c k=v commit` -> `commit`).
+const VALUE_OPTIONS: &[(&str, &[&str])] = &[
+    ("cargo", &["--color", "--config", "-C", "-Z"]),
+    ("docker", &["--config", "--context", "--host", "--log-level", "-H", "-c", "-l"]),
+    ("git", &["--config-env", "--exec-path", "--git-dir", "--namespace", "--super-prefix", "--work-tree", "-C", "-c"]),
+    ("kubectl", &["--cluster", "--context", "--kubeconfig", "--namespace", "--user", "-n", "-s"]),
+    ("npm", &["--prefix", "--registry", "--userconfig", "--workspace", "-w"]),
+    ("pnpm", &["--dir", "--filter", "-C", "-F"]),
+    ("yarn", &["--cwd"]),
+];
+
+/// The subcommand of a simple command: its first argument that is neither an
+/// option nor the value of a known global option. `None` when there is none
+/// (`npm --version`).
+pub fn subcommand(cmd: &SimpleCommand) -> Option<&str> {
+    let value_opts: &[&str] =
+        VALUE_OPTIONS.iter().find(|(p, _)| *p == cmd.program).map(|(_, opts)| *opts).unwrap_or(&[]);
+    let mut i = 0;
+    while i < cmd.args.len() {
+        let arg = cmd.args[i].as_str();
+        if arg == "--" {
+            return cmd.args.get(i + 1).map(String::as_str);
+        }
+        if arg.len() > 1 && arg.starts_with('-') {
+            i += if value_opts.contains(&arg) { 2 } else { 1 };
+            continue;
+        }
+        // `cargo +nightly build`
+        if cmd.program == "cargo" && arg.starts_with('+') {
+            i += 1;
+            continue;
+        }
+        return Some(arg);
+    }
+    None
+}
+
+/// Options of one program and subcommand that take a value. A value is
+/// never read as a flag: `git commit -mnew` has no `-n`, and in
+/// `git commit -m -n` the `-n` is the message.
+struct ValueOptions {
+    /// Short options whose value is the rest of the word or the next word.
+    required: &'static str,
+    /// Short options whose value, if any, is the rest of the word
+    /// (`git commit -uno`).
+    attached: &'static str,
+    /// Long options whose value is the next word (unless given with `=`).
+    long: &'static [&'static str],
+}
+
+const NO_VALUE_OPTIONS: ValueOptions = ValueOptions { required: "", attached: "", long: &[] };
+
+fn value_options(program: &str, subcommand: Option<&str>) -> ValueOptions {
+    match (program, subcommand) {
+        ("git", Some("commit")) => ValueOptions {
+            required: "mFCct",
+            attached: "uS",
+            long: &[
+                "--author",
+                "--cleanup",
+                "--config-env",
+                "--date",
+                "--exec-path",
+                "--file",
+                "--fixup",
+                "--git-dir",
+                "--message",
+                "--namespace",
+                "--pathspec-from-file",
+                "--reedit-message",
+                "--reuse-message",
+                "--squash",
+                "--super-prefix",
+                "--template",
+                "--trailer",
+                "--work-tree",
+            ],
+        },
+        ("git", Some("push")) => ValueOptions {
+            required: "Cco",
+            attached: "",
+            long: &[
+                "--config-env",
+                "--exec",
+                "--exec-path",
+                "--git-dir",
+                "--namespace",
+                "--push-option",
+                "--receive-pack",
+                "--repo",
+                "--super-prefix",
+                "--work-tree",
+            ],
+        },
+        // `git -C dir -c k=v <subcommand>`
+        ("git", _) => ValueOptions {
+            required: "Cc",
+            attached: "",
+            long: &["--config-env", "--exec-path", "--git-dir", "--namespace", "--super-prefix", "--work-tree"],
+        },
+        _ => NO_VALUE_OPTIONS,
+    }
+}
+
+/// True when `flag` is present in the command's arguments (before a bare
+/// `--`).
+///
+/// - a long flag matches itself, `--flag=value`, and an abbreviation of at
+///   least five characters (`--no-verif` for `--no-verify`, as getopt
+///   accepts);
+/// - a single-letter flag (`-n`) matches itself and inside a cluster of
+///   short options (`-anm`), up to the first option that takes a value
+///   (`-mnew` is `-m new`, not `-m -n -e -w`);
+/// - the word after an option that takes a value is that value, not a flag
+///   (`git commit -m -n`, `git commit --message -n`);
+/// - anything else must be equal.
+///
+/// Which options take a value is known for `git commit` and `git push`;
+/// other commands are read as plain clusters.
+fn flag_present(flag: &str, cmd: &SimpleCommand) -> bool {
+    let opts = value_options(&cmd.program, subcommand(cmd));
+    let short = match flag.as_bytes() {
+        [b'-', c] if *c != b'-' => Some(*c as char),
+        _ => None,
+    };
+    let long = flag.starts_with("--");
+    let args = &cmd.args;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        i += 1;
+        if arg == "--" {
+            return false;
+        }
+        if arg == flag {
+            return true;
+        }
+        if arg.starts_with("--") {
+            if long {
+                let name = arg.split('=').next().unwrap_or(arg);
+                if name == flag || (name.len() >= 5 && flag.starts_with(name)) {
+                    return true;
+                }
+            }
+            if opts.long.contains(&arg) {
+                i += 1; // its value
+            }
+            continue;
+        }
+        if arg.len() < 2 || !arg.starts_with('-') {
+            continue;
+        }
+        // A cluster of short options, cut at the first one that takes a value.
+        let letters = &arg[1..];
+        let mut cluster_end = letters.len();
+        for (at, c) in letters.char_indices() {
+            let required = opts.required.contains(c);
+            if required || opts.attached.contains(c) {
+                if short == Some(c) {
+                    return true;
+                }
+                cluster_end = at;
+                if required && at + c.len_utf8() == letters.len() {
+                    i += 1; // the next word is its value
+                }
+                break;
+            }
+        }
+        if let Some(letter) = short {
+            let cluster = &letters[..cluster_end];
+            let is_cluster = arg.len() > 2 && !cluster.is_empty() && cluster.chars().all(|c| c.is_ascii_alphanumeric());
+            if is_cluster && cluster.contains(letter) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Arguments that only ask a program about itself.
+const INFO_FLAGS: [&str; 5] = ["--help", "--version", "-V", "-h", "-v"];
+
+/// `npm --version`, `terraform apply --help`: nothing is run.
+fn info_only(cmd: &SimpleCommand) -> bool {
+    cmd.args.iter().any(|a| a == "--help")
+        || (!cmd.args.is_empty() && cmd.args.iter().all(|a| INFO_FLAGS.contains(&a.as_str())))
+}
+
+/// Programs that print their arguments; a rule with only a `pattern` does
+/// not read them as the command they mention.
+const PRINTERS: [&str; 2] = ["echo", "printf"];
+
+/// Flags whose values are human-written prose (commit messages, PR bodies,
+/// titles, notes) rather than executable syntax or config arguments.
+const PROSE_VALUE_FLAGS: &[&str] = &[
+    "-m",
+    "--message",
+    "--body",
+    "--title",
+    "--notes",
+    "--description",
+    "--comment",
+];
+
+/// True when `prev` is a flag whose next argument is human-written prose.
+fn is_prose_value_flag(program: &str, prev: &str) -> bool {
+    if PROSE_VALUE_FLAGS.contains(&prev) {
+        return true;
+    }
+    // Short option clusters ending in `m` for `git` (e.g. `git commit -am "msg"`),
+    // excluding clusters that already consume a value before `m` (e.g. `-cm`).
+    program == "git"
+        && prev.len() > 2
+        && prev.starts_with('-')
+        && !prev.starts_with("--")
+        && prev.ends_with('m')
+        && prev[1..prev.len() - 1]
+            .chars()
+            .all(|c| c.is_ascii_alphabetic() && !matches!(c, 'c' | 'C' | 'F' | 't'))
+}
+
+/// Byte offset within `arg` where an attached prose value begins (`--message=...`,
+/// `git commit -m...` / `-am...`), if `arg` carries one.
+fn attached_prose_value_offset(program: &str, arg: &str) -> Option<usize> {
+    if arg.starts_with("--") {
+        let (flag, _) = arg.split_once('=')?;
+        if PROSE_VALUE_FLAGS.contains(&flag) {
+            return Some(flag.len() + 1);
+        }
+        return None;
+    }
+    if program == "git" && arg.len() > 2 && arg.starts_with('-') {
+        let letters = &arg[1..];
+        for (at, c) in letters.char_indices() {
+            if c == 'm' {
+                let value_start = 1 + at + 1;
+                return (value_start < arg.len()).then_some(value_start);
+            }
+            if !c.is_ascii_alphabetic() || matches!(c, 'c' | 'C' | 'F' | 't') {
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// How many candidate matches of a pattern are examined per command.
+const MAX_PATTERN_CANDIDATES: usize = 64;
+
+/// True when `re` matches the command text at a place that is not inside a
+/// known prose argument (commit message `-m`/`--message`, PR `--body`, or
+/// `echo`/`printf` arguments). `prefix` is text put before `cmd.text` (the
+/// `NAME=value` assignments).
+fn pattern_hits(re: &Regex, cmd: &SimpleCommand, prefix: &str) -> bool {
+    let mut prose: Vec<(usize, usize)> = Vec::new();
+    let is_printer = PRINTERS.contains(&cmd.program.as_str());
+    let mut offset = cmd.program.len();
+    for (idx, arg) in cmd.args.iter().enumerate() {
+        let start = offset + 1;
+        offset = start + arg.len();
+        if is_printer || (idx > 0 && is_prose_value_flag(&cmd.program, &cmd.args[idx - 1])) {
+            prose.push((prefix.len() + start, prefix.len() + offset));
+        } else if let Some(val_off) = attached_prose_value_offset(&cmd.program, arg) {
+            prose.push((prefix.len() + start + val_off, prefix.len() + offset));
+        }
+    }
+    if offset != cmd.text.len() {
+        // The text was not built from program and args: no spans known.
+        prose.clear();
+    }
+    let owned;
+    let text: &str = if prefix.is_empty() {
+        &cmd.text
+    } else {
+        owned = format!("{prefix}{}", cmd.text);
+        &owned
+    };
+    let mut from = 0;
+    for _ in 0..MAX_PATTERN_CANDIDATES {
+        let Some(found) = re.find_at(text, from) else { return false };
+        let at = found.start();
+        match prose.iter().find(|(s, e)| *s <= at && at < *e) {
+            None => return true,
+            // Nothing valid can start before the end of this argument.
+            Some((_, end)) => from = *end,
+        }
+        if from > text.len() {
+            return false;
+        }
+    }
+    false
+}
+
+/// Maximum number of prefilter literals kept for a pattern. Above this cap,
+/// `extract_required_literals` returns `None` to fall back to regex compilation.
+const MAX_PREFILTER_LITERALS: usize = 32;
+/// Maximum group nesting depth parsed by the literal prefilter extractor.
+const MAX_PREFILTER_DEPTH: usize = 32;
+/// Minimum length (in ASCII bytes) of a required literal to act as a prefilter.
+const MIN_PREFILTER_LITERAL_LEN: usize = 2;
+
+/// Extracts a 100% sound (zero false negatives) set of lowercase ASCII literal
+/// substrings from `pattern` such that any pure-ASCII string matched by
+/// `pattern` MUST contain at least one returned literal (ASCII
+/// case-insensitively).
+///
+/// Returns `None` whenever any top-level alternation branch has no guaranteed
+/// ASCII literal of length >= 2 (e.g. `.*`, `[a-z]+`, `\d+`, `a?`, `(foo)?`),
+/// or when unsupported/complex syntax (such as `(?x)` verbose mode) is present,
+/// signalling the caller to compile and run the regex directly.
+pub fn extract_required_literals(pattern: &str) -> Option<Vec<String>> {
+    let mut parser = PrefilterParser { src: pattern, pos: 0, depth: 0 };
+    parser.parse_alternation(false).ok().flatten()
+}
+
+struct PrefilterParser<'a> {
+    src: &'a str,
+    pos: usize,
+    depth: usize,
+}
+
+impl<'a> PrefilterParser<'a> {
+    fn peek_char(&self) -> Option<char> {
+        self.src[self.pos..].chars().next()
+    }
+
+    fn next_char(&mut self) -> Option<char> {
+        let ch = self.peek_char()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
+    }
+
+    fn parse_alternation(&mut self, stop_at_rparen: bool) -> Result<Option<Vec<String>>, ()> {
+        let mut all_lits: Vec<String> = Vec::new();
+        let mut any_branch_none = false;
+
+        loop {
+            match self.parse_branch()? {
+                Some(lits) if !any_branch_none => all_lits.extend(lits),
+                Some(_) => {}
+                None => any_branch_none = true,
+            }
+            match self.peek_char() {
+                Some('|') => {
+                    self.next_char();
+                }
+                Some(')') => {
+                    if stop_at_rparen {
+                        self.next_char();
+                        break;
+                    }
+                    return Err(());
+                }
+                None => {
+                    if stop_at_rparen {
+                        return Err(());
+                    }
+                    break;
+                }
+                Some(_) => return Err(()),
+            }
+        }
+
+        if any_branch_none || all_lits.is_empty() {
+            return Ok(None);
+        }
+
+        // Deduplicate and drop any literal that already contains a shorter
+        // literal in the same disjunction (e.g. `--force-with-lease` is
+        // subsumed by `--force`).
+        all_lits.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+        all_lits.dedup();
+        let mut kept: Vec<String> = Vec::with_capacity(all_lits.len());
+        for lit in all_lits {
+            if !kept.iter().any(|shorter| lit.contains(shorter.as_str())) {
+                kept.push(lit);
+            }
+        }
+        if kept.len() > MAX_PREFILTER_LITERALS {
+            return Ok(None);
+        }
+        Ok(Some(kept))
+    }
+
+    fn parse_branch(&mut self) -> Result<Option<Vec<String>>, ()> {
+        let mut candidates: Vec<Vec<String>> = Vec::new();
+        let mut run = String::new();
+
+        while let Some(ch) = self.peek_char() {
+            if matches!(ch, '|' | ')') {
+                break;
+            }
+            match ch {
+                '^' | '$' => {
+                    self.next_char();
+                }
+                '.' => {
+                    self.next_char();
+                    flush_run(&mut run, &mut candidates);
+                    let _ = self.parse_quantifier()?;
+                }
+                '?' | '*' | '+' => return Err(()),
+                '[' => {
+                    flush_run(&mut run, &mut candidates);
+                    self.skip_char_class()?;
+                    let _ = self.parse_quantifier()?;
+                }
+                '(' => {
+                    self.next_char();
+                    if self.peek_char() == Some('?') {
+                        self.next_char();
+                        match self.parse_group_header()? {
+                            GroupHeader::InlineFlags => {
+                                // Standalone flag modifier like `(?i)`: zero-width.
+                                continue;
+                            }
+                            GroupHeader::Scoped => {}
+                        }
+                    }
+                    flush_run(&mut run, &mut candidates);
+                    if self.depth >= MAX_PREFILTER_DEPTH {
+                        return Err(());
+                    }
+                    self.depth += 1;
+                    let inner = self.parse_alternation(true)?;
+                    self.depth -= 1;
+                    let (min_rep, _) = self.parse_quantifier()?;
+                    if min_rep >= 1 {
+                        if let Some(lits) = inner {
+                            candidates.push(lits);
+                        }
+                    }
+                }
+                '\\' => {
+                    self.next_char();
+                    let Some(esc) = self.next_char() else {
+                        return Err(());
+                    };
+                    match esc {
+                        'b' | 'B' | 'A' | 'z' => {
+                            if esc == 'b' && self.peek_char() == Some('{') {
+                                self.skip_braced()?;
+                            }
+                        }
+                        'd' | 'D' | 's' | 'S' | 'w' | 'W' => {
+                            flush_run(&mut run, &mut candidates);
+                            let _ = self.parse_quantifier()?;
+                        }
+                        'p' | 'P' => {
+                            flush_run(&mut run, &mut candidates);
+                            if self.peek_char() == Some('{') {
+                                self.skip_braced()?;
+                            } else {
+                                self.next_char().ok_or(())?;
+                            }
+                            let _ = self.parse_quantifier()?;
+                        }
+                        'n' | 'r' | 't' | 'f' | 'v' | 'a' => {
+                            flush_run(&mut run, &mut candidates);
+                            let _ = self.parse_quantifier()?;
+                        }
+                        'x' | 'u' | 'U' | 'Q' | 'E' => return Err(()),
+                        c if c.is_ascii_punctuation() => {
+                            self.push_literal_char(c, &mut run, &mut candidates)?;
+                        }
+                        _ => return Err(()),
+                    }
+                }
+                '{' => {
+                    self.next_char();
+                    flush_run(&mut run, &mut candidates);
+                }
+                c => {
+                    self.next_char();
+                    if c.is_ascii() {
+                        self.push_literal_char(c, &mut run, &mut candidates)?;
+                    } else {
+                        flush_run(&mut run, &mut candidates);
+                        let _ = self.parse_quantifier()?;
+                    }
+                }
+            }
+        }
+
+        flush_run(&mut run, &mut candidates);
+        Ok(candidates.into_iter().max_by_key(candidate_score))
+    }
+
+    fn push_literal_char(
+        &mut self,
+        c: char,
+        run: &mut String,
+        candidates: &mut Vec<Vec<String>>,
+    ) -> Result<(), ()> {
+        let (min_rep, max_rep) = self.parse_quantifier()?;
+        let lower = c.to_ascii_lowercase();
+        if min_rep == 0 {
+            flush_run(run, candidates);
+        } else if max_rep == Some(min_rep) {
+            let copies = min_rep.min(8);
+            for _ in 0..copies {
+                run.push(lower);
+            }
+            if min_rep > 8 {
+                flush_run(run, candidates);
+            }
+        } else {
+            // Variable repetition with min >= 1 (e.g. `fo+bar` -> `"fo"` and `"obar"`):
+            // `copies` repetitions immediately follow the preceding literal and
+            // `copies` repetitions immediately precede the following literal.
+            let copies = min_rep.min(8);
+            for _ in 0..copies {
+                run.push(lower);
+            }
+            flush_run(run, candidates);
+            for _ in 0..copies {
+                run.push(lower);
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_group_header(&mut self) -> Result<GroupHeader, ()> {
+        match self.peek_char() {
+            Some(':') => {
+                self.next_char();
+                Ok(GroupHeader::Scoped)
+            }
+            Some('P') => {
+                self.next_char();
+                if self.next_char() != Some('<') {
+                    return Err(());
+                }
+                self.skip_angle_name()?;
+                Ok(GroupHeader::Scoped)
+            }
+            Some('<') => {
+                self.next_char();
+                self.skip_angle_name()?;
+                Ok(GroupHeader::Scoped)
+            }
+            Some(_) => {
+                let mut negated = false;
+                let mut saw_flag = false;
+                loop {
+                    match self.next_char() {
+                        Some(':') => return Ok(GroupHeader::Scoped),
+                        Some(')') if saw_flag => return Ok(GroupHeader::InlineFlags),
+                        Some('-') if !negated => negated = true,
+                        Some('x') if !negated => return Err(()),
+                        Some('i' | 'm' | 's' | 'u' | 'U' | 'R' | 'x') => saw_flag = true,
+                        _ => return Err(()),
+                    }
+                }
+            }
+            None => Err(()),
+        }
+    }
+
+    fn skip_angle_name(&mut self) -> Result<(), ()> {
+        let mut len = 0;
+        while let Some(c) = self.next_char() {
+            if c == '>' {
+                return if len > 0 { Ok(()) } else { Err(()) };
+            }
+            len += 1;
+        }
+        Err(())
+    }
+
+    fn skip_braced(&mut self) -> Result<(), ()> {
+        if self.next_char() != Some('{') {
+            return Err(());
+        }
+        while let Some(c) = self.next_char() {
+            if c == '}' {
+                return Ok(());
+            }
+        }
+        Err(())
+    }
+
+    fn skip_char_class(&mut self) -> Result<(), ()> {
+        if self.next_char() != Some('[') {
+            return Err(());
+        }
+        let mut depth = 1usize;
+        let mut at_class_start = true;
+        let mut seen_caret = false;
+        while let Some(ch) = self.next_char() {
+            match ch {
+                '\\' => {
+                    self.next_char().ok_or(())?;
+                    at_class_start = false;
+                }
+                '^' if at_class_start && !seen_caret => {
+                    seen_caret = true;
+                }
+                '[' => {
+                    depth += 1;
+                    at_class_start = true;
+                    seen_caret = false;
+                }
+                ']' if !at_class_start => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                }
+                _ => {
+                    at_class_start = false;
+                }
+            }
+        }
+        Err(())
+    }
+
+    fn parse_quantifier(&mut self) -> Result<(usize, Option<usize>), ()> {
+        match self.peek_char() {
+            Some('?') => {
+                self.next_char();
+                if self.peek_char() == Some('?') {
+                    self.next_char();
+                }
+                Ok((0, Some(1)))
+            }
+            Some('*') => {
+                self.next_char();
+                if self.peek_char() == Some('?') {
+                    self.next_char();
+                }
+                Ok((0, None))
+            }
+            Some('+') => {
+                self.next_char();
+                if self.peek_char() == Some('?') {
+                    self.next_char();
+                }
+                Ok((1, None))
+            }
+            Some('{') => {
+                let saved = self.pos;
+                self.next_char();
+                let Some(min) = self.parse_digits() else {
+                    self.pos = saved;
+                    return Ok((1, Some(1)));
+                };
+                match self.peek_char() {
+                    Some('}') => {
+                        self.next_char();
+                        if self.peek_char() == Some('?') {
+                            self.next_char();
+                        }
+                        Ok((min, Some(min)))
+                    }
+                    Some(',') => {
+                        self.next_char();
+                        if self.peek_char() == Some('}') {
+                            self.next_char();
+                            if self.peek_char() == Some('?') {
+                                self.next_char();
+                            }
+                            return Ok((min, None));
+                        }
+                        let Some(max) = self.parse_digits() else {
+                            self.pos = saved;
+                            return Ok((1, Some(1)));
+                        };
+                        if self.peek_char() != Some('}') {
+                            self.pos = saved;
+                            return Ok((1, Some(1)));
+                        }
+                        if max < min {
+                            return Err(());
+                        }
+                        self.next_char();
+                        if self.peek_char() == Some('?') {
+                            self.next_char();
+                        }
+                        Ok((min, Some(max)))
+                    }
+                    _ => {
+                        self.pos = saved;
+                        Ok((1, Some(1)))
+                    }
+                }
+            }
+            _ => Ok((1, Some(1))),
+        }
+    }
+
+    fn parse_digits(&mut self) -> Option<usize> {
+        let start = self.pos;
+        while let Some(c) = self.peek_char() {
+            if c.is_ascii_digit() {
+                self.next_char();
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return None;
+        }
+        self.src[start..self.pos].parse::<usize>().ok().or(Some(usize::MAX))
+    }
+}
+
+enum GroupHeader {
+    InlineFlags,
+    Scoped,
+}
+
+fn flush_run(run: &mut String, candidates: &mut Vec<Vec<String>>) {
+    if run.len() >= MIN_PREFILTER_LITERAL_LEN {
+        candidates.push(vec![std::mem::take(run)]);
+    } else {
+        run.clear();
+    }
+}
+
+/// Scores a branch's required-literal candidate for selectivity:
+/// prefers literals of length >= 4 (so `husky`/`lefthook` beat `=0` and
+/// `commit` beats `git`), then fewer alternatives (1 is best), then longer
+/// minimum literal length.
+fn candidate_score(lits: &Vec<String>) -> (bool, std::cmp::Reverse<usize>, usize, usize) {
+    let min_len = lits.iter().map(String::len).min().unwrap_or(0);
+    let total_len: usize = lits.iter().map(String::len).sum();
+    (min_len >= 4, std::cmp::Reverse(lits.len()), min_len, total_len)
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let first = n[0];
+    let end = h.len() - n.len();
+    let mut i = 0;
+    while i <= end {
+        if h[i].to_ascii_lowercase() == first
+            && h[i + 1..i + n.len()].eq_ignore_ascii_case(&n[1..])
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns `true` if `cmd` could possibly match a pattern with the given
+/// lowercase ASCII `prefilter` literals. Falls back to `true` on any non-ASCII
+/// text so Unicode case-folding (e.g. Kelvin sign / long-s under `(?i)`) can
+/// never cause a false negative.
+fn prefilter_matches(prefilter: &[String], cmd: &SimpleCommand) -> bool {
+    if !cmd.text.is_ascii() {
+        return true;
+    }
+    if prefilter.iter().any(|lit| contains_ascii_case_insensitive(&cmd.text, lit)) {
+        return true;
+    }
+    if !cmd.env.is_empty() {
+        let mut full = env_prefix(cmd);
+        full.push_str(&cmd.text);
+        if !full.is_ascii() {
+            return true;
+        }
+        return prefilter.iter().any(|lit| contains_ascii_case_insensitive(&full, lit));
+    }
+    false
+}
+
+fn compile_regex(pattern: &str) -> Option<Regex> {
+    RegexBuilder::new(pattern).size_limit(REGEX_SIZE_LIMIT).build().ok()
+}
+
+fn command_matches(
+    m: &ActionMatch,
+    prefilter: Option<&[String]>,
+    pattern_cell: &OnceLock<Option<Regex>>,
+    cmd: &SimpleCommand,
+) -> bool {
+    if !m.program.is_empty() && !m.program.contains(&cmd.program) {
+        return false;
+    }
+    if !m.subcommand.is_empty() {
+        match subcommand(cmd) {
+            Some(sub) if m.subcommand.iter().any(|s| s == sub) => {}
+            _ => return false,
+        }
+    }
+    if !m.flags.is_empty() && !m.flags.iter().any(|f| flag_present(f, cmd)) {
+        return false;
+    }
+    match &m.pattern {
+        Some(raw_pat) => {
+            if m.program.is_empty() && PRINTERS.contains(&cmd.program.as_str()) {
+                return false;
+            }
+            if let Some(lits) = prefilter {
+                if !prefilter_matches(lits, cmd) {
+                    return false;
+                }
+            }
+            let Some(re) = pattern_cell.get_or_init(|| compile_regex(raw_pat)).as_ref() else {
+                return false;
+            };
+            if !pattern_hits(re, cmd, "") && !(!cmd.env.is_empty() && pattern_hits(re, cmd, &env_prefix(cmd))) {
+                return false;
+            }
+        }
+        // A rule that names only the program (and subcommand) is about
+        // running it, not about asking for its version or help.
+        None if m.flags.is_empty() && info_only(cmd) => return false,
+        None => {}
+    }
+    true
+}
+
+/// A command rule whose regex pattern is compiled lazily on first prefilter hit.
+struct CommandMatcher<'a> {
+    m: &'a ActionMatch,
+    prefilter: Option<Vec<String>>,
+    pattern: OnceLock<Option<Regex>>,
+}
+
+impl<'a> CommandMatcher<'a> {
+    /// `None` for path-write rules and rules with an empty `match`.
+    /// Regex compilation is deferred until `program`, `subcommand`, `flags`,
+    /// and literal `prefilter` checks pass in `matches()`.
+    fn new(m: &'a ActionMatch) -> Option<CommandMatcher<'a>> {
+        if m.is_path_write() {
+            return None;
+        }
+        if m.program.is_empty() && m.subcommand.is_empty() && m.flags.is_empty() && m.pattern.is_none() {
+            return None;
+        }
+        let prefilter = m.pattern.as_deref().and_then(extract_required_literals);
+        Some(CommandMatcher { m, prefilter, pattern: OnceLock::new() })
+    }
+
+    /// Validates that `m` is a non-empty command rule and its regex (if any) compiles.
+    fn validate(m: &ActionMatch) -> bool {
+        if m.is_path_write() {
+            return false;
+        }
+        if m.program.is_empty() && m.subcommand.is_empty() && m.flags.is_empty() && m.pattern.is_none() {
+            return false;
+        }
+        m.pattern.as_deref().is_none_or(|p| compile_regex(p).is_some())
+    }
+
+    fn matches(&self, cmd: &SimpleCommand) -> bool {
+        command_matches(self.m, self.prefilter.as_deref(), &self.pattern, cmd)
+    }
+}
+
+/// `NAME=value ... ` before the command text: lets a pattern see leading
+/// assignments (`HUSKY=0 git commit`), which `SimpleCommand::text` leaves out.
+fn env_prefix(cmd: &SimpleCommand) -> String {
+    let mut s = String::new();
+    for (k, v) in &cmd.env {
+        s.push_str(k);
+        s.push('=');
+        s.push_str(v);
+        s.push(' ');
+    }
+    s
+}
+
+fn glob(pattern: &str) -> Option<GlobMatcher> {
+    let pattern = pattern.strip_prefix("./").unwrap_or(pattern);
+    GlobBuilder::new(pattern).literal_separator(true).build().ok().map(|g| g.compile_matcher())
+}
+
+fn normalize_path(path: &str) -> &str {
+    let mut p = path;
+    while let Some(rest) = p.strip_prefix("./") {
+        p = rest;
+    }
+    p
+}
+
+/// Fast-path representation for common path-write globs (`pnpm-lock.yaml`,
+/// `**/pnpm-lock.yaml`, `**/.env*`, `**/*.gen.ts`) that avoids compiling a
+/// regex automaton on the hot `PreToolUse` path while preserving exact
+/// `globset` (`literal_separator(true)`) semantics.
+enum FastGlob {
+    Exact(String),
+    AnyDirExact(String),
+    AnyDirPrefix(String),
+    AnyDirSuffix(String),
+}
+
+impl FastGlob {
+    fn parse(pattern: &str) -> Option<FastGlob> {
+        if pattern.contains(['\\', '?', '[', ']', '{', '}']) {
+            return None;
+        }
+        if !pattern.contains('*') {
+            return Some(FastGlob::Exact(pattern.to_owned()));
+        }
+        let rest = pattern.strip_prefix("**/")?;
+        if rest.is_empty() || rest.contains('/') {
+            return None;
+        }
+        if !rest.contains('*') {
+            return Some(FastGlob::AnyDirExact(rest.to_owned()));
+        }
+        if let Some(prefix) = rest.strip_suffix('*') {
+            if !prefix.is_empty() && !prefix.contains('*') {
+                return Some(FastGlob::AnyDirPrefix(prefix.to_owned()));
+            }
+        }
+        if let Some(suffix) = rest.strip_prefix('*') {
+            if !suffix.is_empty() && !suffix.contains('*') {
+                return Some(FastGlob::AnyDirSuffix(suffix.to_owned()));
+            }
+        }
+        None
+    }
+
+    fn is_match(&self, path: &str) -> bool {
+        match self {
+            FastGlob::Exact(exact) => path == exact,
+            FastGlob::AnyDirExact(name) => path.rsplit('/').next().is_some_and(|b| !b.is_empty() && b == name),
+            FastGlob::AnyDirPrefix(prefix) => path.rsplit('/').next().is_some_and(|b| b.starts_with(prefix)),
+            FastGlob::AnyDirSuffix(suffix) => path.rsplit('/').next().is_some_and(|b| b.ends_with(suffix)),
+        }
+    }
+}
+
+/// Compiled glob collection using fast basename/exact checks plus a single
+/// `GlobSet` for general patterns.
+struct GlobList {
+    fast: Vec<FastGlob>,
+    slow: Option<GlobSet>,
+}
+
+impl GlobList {
+    /// Compiles every glob; `None` when any glob is invalid.
+    fn new(patterns: &[String]) -> Option<GlobList> {
+        let mut fast = Vec::new();
+        let mut builder = GlobSetBuilder::new();
+        let mut has_slow = false;
+        for raw in patterns {
+            let p = raw.strip_prefix("./").unwrap_or(raw);
+            if let Some(fg) = FastGlob::parse(p) {
+                fast.push(fg);
+            } else {
+                let g = GlobBuilder::new(p).literal_separator(true).build().ok()?;
+                builder.add(g);
+                has_slow = true;
+            }
+        }
+        let slow = if has_slow { Some(builder.build().ok()?) } else { None };
+        Some(GlobList { fast, slow })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.fast.is_empty() && self.slow.is_none()
+    }
+
+    fn is_match(&self, path: &str) -> bool {
+        self.fast.iter().any(|g| g.is_match(path)) || self.slow.as_ref().is_some_and(|s| s.is_match(path))
+    }
+}
+
+/// A path-write rule with its globs compiled once into fast checks + `GlobSet`.
+struct WriteMatcher {
+    write: GlobList,
+    scope: GlobList,
+    exclude: GlobList,
+}
+
+impl WriteMatcher {
+    /// `None` for command rules and rules with a glob that does not compile.
+    fn new(rule: &Rule, spec: &ActionSpec) -> Option<WriteMatcher> {
+        if !spec.matcher.is_path_write() {
+            return None;
+        }
+        Some(WriteMatcher {
+            write: GlobList::new(&spec.matcher.write)?,
+            scope: GlobList::new(&rule.scope.paths)?,
+            exclude: GlobList::new(&rule.scope.exclude)?,
+        })
+    }
+
+    fn matches(&self, path: &str) -> bool {
+        let path = normalize_path(path);
+        self.write.is_match(path)
+            && (self.scope.is_empty() || self.scope.is_match(path))
+            && !self.exclude.is_match(path)
+    }
+}
+
+struct CompiledCommandRule {
+    rule: Rule,
+    spec: ActionSpec,
+    prefilter: Option<Vec<String>>,
+    pattern: OnceLock<Option<Regex>>,
+}
+
+struct CompiledWriteRule {
+    rule: Rule,
+    spec: ActionSpec,
+    matcher: WriteMatcher,
+}
+
+/// Precompiled action rules (`when: run` and `when: write`) ready for
+/// repeated evaluation (e.g. `backtest.rs`) without recompiling regexes or
+/// `GlobSet`s on every tool call.
+pub struct CompiledActionSet {
+    commands: Vec<CompiledCommandRule>,
+    writes: Vec<CompiledWriteRule>,
+}
+
+impl CompiledActionSet {
+    /// Builds a compiled action rule set from `plan`. Command regexes are
+    /// compiled lazily on first prefilter hit; write globs are compiled once
+    /// into fast matchers / `GlobSet`s.
+    pub fn new(plan: &Plan) -> CompiledActionSet {
+        let mut commands = Vec::new();
+        let mut writes = Vec::new();
+        for rule in plan.rules_of(Kind::Action) {
+            let Some(spec) = rule.action() else { continue };
+            if spec.matcher.is_path_write() {
+                if let Some(matcher) = WriteMatcher::new(rule, spec) {
+                    writes.push(CompiledWriteRule { rule: rule.clone(), spec: spec.clone(), matcher });
+                }
+            } else if let Some(cm) = CommandMatcher::new(&spec.matcher) {
+                commands.push(CompiledCommandRule {
+                    rule: rule.clone(),
+                    spec: spec.clone(),
+                    prefilter: cm.prefilter,
+                    pattern: OnceLock::new(),
+                });
+            }
+        }
+        CompiledActionSet { commands, writes }
+    }
+
+    /// True when the compiled set contains neither command nor write rules.
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty() && self.writes.is_empty()
+    }
+
+    /// Evaluates every precompiled command action rule against `commands`.
+    /// Produces the same sorted findings as [`evaluate_command`].
+    pub fn evaluate_command(&self, commands: &[SimpleCommand]) -> Vec<Finding> {
+        let mut findings = Vec::new();
+        if commands.is_empty() || self.commands.is_empty() {
+            return findings;
+        }
+        for entry in &self.commands {
+            for cmd in commands
+                .iter()
+                .filter(|c| command_matches(&entry.spec.matcher, entry.prefilter.as_deref(), &entry.pattern, c))
+            {
+                findings.push(command_finding(&entry.rule, &entry.spec, cmd));
+            }
+        }
+        crate::types::sort_findings(&mut findings);
+        findings
+    }
+
+    /// Evaluates every precompiled path-write action rule against one write
+    /// tool call (`tool` must be in `WRITE_TOOLS`, `path` repo-relative).
+    /// Produces the same sorted findings as [`evaluate_write`].
+    pub fn evaluate_write(&self, tool: &str, path: &str) -> Vec<Finding> {
+        let mut findings = Vec::new();
+        if !WRITE_TOOLS.contains(&tool) || self.writes.is_empty() {
+            return findings;
+        }
+        let path = normalize_path(path);
+        for entry in &self.writes {
+            if !entry.matcher.matches(path) {
+                continue;
+            }
+            findings.push(write_finding(&entry.rule, &entry.spec, tool, path));
+        }
+        crate::types::sort_findings(&mut findings);
+        findings
+    }
+}
+
+/// True when the action COMMAND rule matches at least one of `commands`
+/// (see `ActionMatch` for the exact semantics). False for path-write rules
+/// and non-action rules. Used by `evaluate_command` and by `ratchet test`.
+///
+/// Beyond the `ActionMatch` contract: `subcommand` skips the values of the
+/// well-known global options of git, npm, pnpm, yarn, cargo, docker and
+/// kubectl; `flags` stop at a bare `--` and accept getopt abbreviations of
+/// long flags; `pattern` is also tried against the text prefixed with the
+/// command's `NAME=value` assignments. A rule whose `match` is empty or
+/// whose regex does not compile matches nothing.
+pub fn rule_matches_commands(rule: &Rule, commands: &[SimpleCommand]) -> bool {
+    let Some(spec) = rule.action() else { return false };
+    let Some(matcher) = CommandMatcher::new(&spec.matcher) else { return false };
+    commands.iter().any(|c| matcher.matches(c))
+}
+
+/// True when the action PATH-WRITE rule matches the repo-relative `path`
+/// (`ActionMatch::write` globs, minus `scope.exclude`; `*` never crosses
+/// `/`). False for command rules and non-action rules.
+///
+/// A non-empty `scope.paths` narrows the rule further. A rule with a glob
+/// that does not compile matches nothing.
+pub fn rule_matches_write(rule: &Rule, path: &str) -> bool {
+    let Some(spec) = rule.action() else { return false };
+    let Some(matcher) = WriteMatcher::new(rule, spec) else { return false };
+    matcher.matches(path)
+}
+
+fn finding(
+    rule: &Rule,
+    spec: &ActionSpec,
+    vars: &BTreeMap<&str, String>,
+    program: Option<&str>,
+    sub: Option<&str>,
+) -> Finding {
+    // `suggest` keys, most specific first: `"npm ci"`, `npm`, `*`.
+    let by_subcommand = match (program, sub) {
+        (Some(p), Some(s)) => spec.suggest.get(&format!("{p} {s}")),
+        _ => None,
+    };
+    let fix_template = rule
+        .fix
+        .as_deref()
+        .or(by_subcommand.map(String::as_str))
+        .or_else(|| program.and_then(|p| spec.suggest.get(p)).map(String::as_str))
+        .or_else(|| spec.suggest.get("*").map(String::as_str));
+    Finding {
+        rule_id: rule.id.clone(),
+        kind: Kind::Action,
+        level: rule.level,
+        message: render::render_template(&rule.message, vars),
+        fix: fix_template.map(|t| render::render_template(t, vars)),
+        source: rule.from.source.clone(),
+        source_line: rule.from.line,
+        quote: rule.from.quote.clone(),
+        path: None,
+        line: None,
+        observed: None,
+        heuristic: false,
+    }
+}
+
+fn command_finding(rule: &Rule, spec: &ActionSpec, cmd: &SimpleCommand) -> Finding {
+    let mut vars: BTreeMap<&str, String> = BTreeMap::new();
+    vars.insert("program", cmd.program.clone());
+    vars.insert("args", cmd.args.join(" "));
+    vars.insert("command", cmd.text.clone());
+    let mut f = finding(rule, spec, &vars, Some(&cmd.program), subcommand(cmd));
+    f.observed = Some(cmd.text.clone());
+    f
+}
+
+fn write_finding(rule: &Rule, spec: &ActionSpec, tool: &str, path: &str) -> Finding {
+    let observed = format!("{tool} {path}");
+    let mut vars: BTreeMap<&str, String> = BTreeMap::new();
+    vars.insert("file", path.to_owned());
+    vars.insert("program", tool.to_owned());
+    vars.insert("args", path.to_owned());
+    vars.insert("command", observed.clone());
+    let mut f = finding(rule, spec, &vars, Some(tool), None);
+    f.path = Some(path.to_owned());
+    f.observed = Some(observed);
+    f
+}
+
+/// Evaluates every supported action command rule (all levels, shadow
+/// included) against the simple commands of one Bash call.
+///
+/// One finding per (rule, matching simple command). `Finding::observed` is
+/// the command's `text`; `message` and `fix` are rendered with `{{program}}`,
+/// `{{args}}`, `{{command}}` (fix from `rule.fix`, else `suggest[program]`,
+/// else `suggest["*"]`). The result is sorted with `sort_findings`.
+/// A rule whose regex or glob fails to compile is skipped (never a panic).
+pub fn evaluate_command(plan: &Plan, commands: &[SimpleCommand]) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    if commands.is_empty() {
+        return findings;
+    }
+    for rule in plan.rules_of(Kind::Action) {
+        let Some(spec) = rule.action() else { continue };
+        let Some(matcher) = CommandMatcher::new(&spec.matcher) else { continue };
+        for cmd in commands.iter().filter(|c| matcher.matches(c)) {
+            findings.push(command_finding(rule, spec, cmd));
+        }
+    }
+    crate::types::sort_findings(&mut findings);
+    findings
+}
+
+/// Evaluates every supported action path-write rule against one write-tool
+/// call. `path` is repo-relative with `/` separators. `Finding::path` is the
+/// path, `observed` is `"<tool> <path>"`, `{{file}}` is available to the
+/// templates. Sorted with `sort_findings`.
+///
+/// `tool` must be one of `WRITE_TOOLS`; any other tool gives no findings.
+pub fn evaluate_write(plan: &Plan, tool: &str, path: &str) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    if !WRITE_TOOLS.contains(&tool) {
+        return findings;
+    }
+    let path = normalize_path(path);
+    for rule in plan.rules_of(Kind::Action) {
+        let Some(spec) = rule.action() else { continue };
+        let Some(matcher) = WriteMatcher::new(rule, spec) else { continue };
+        if !matcher.matches(path) {
+            continue;
+        }
+        findings.push(write_finding(rule, spec, tool, path));
+    }
+    crate::types::sort_findings(&mut findings);
+    findings
+}
+
+/// The first glob of a path-write rule's `match.write` that matches `path`
+/// (after `scope`), if any. With one handler per glob, the handler of this
+/// glob is the one that reports the rule.
+pub fn first_write_glob<'a>(rule: &'a Rule, path: &str) -> Option<&'a str> {
+    if !rule_matches_write(rule, path) {
+        return None;
+    }
+    let path = normalize_path(path);
+    let spec = rule.action()?;
+    spec.matcher.write.iter().find(|g| glob(g).is_some_and(|m| m.is_match(path))).map(String::as_str)
+}
+
+/// Turns the findings of one call into the PreToolUse decision.
+///
+/// - any `enforce` finding: `Deny` with `render::render_deny_all` of all of
+///   them, in the total order;
+/// - else `warn` findings whose rule id is not in `already_warned`:
+///   `Warn` with one `render::render_warn_line` per rule;
+/// - else `Allow`. Shadow findings never affect the decision.
+pub fn decide_action(findings: &[Finding], already_warned: &BTreeSet<String>) -> Decision {
+    decide_command_action(findings, already_warned, &[])
+}
+
+/// `decide_action` for a Bash call: the `enforce` findings are reported in
+/// the order their commands appear in `commands`, so the deny starts with
+/// the first forbidden command and names the others on one line.
+pub fn decide_command_action(
+    findings: &[Finding],
+    already_warned: &BTreeSet<String>,
+    commands: &[SimpleCommand],
+) -> Decision {
+    let position = |f: &Finding| {
+        f.observed
+            .as_deref()
+            .and_then(|o| commands.iter().position(|c| c.text == o))
+            .unwrap_or(usize::MAX)
+    };
+    let mut enforce: Vec<&Finding> = findings.iter().filter(|f| f.level == Level::Enforce).collect();
+    enforce.sort_by(|a, b| (position(a), a.sort_key()).cmp(&(position(b), b.sort_key())));
+    enforce.dedup_by(|b, a| a.rule_id == b.rule_id && a.observed == b.observed && a.path == b.path);
+    if !enforce.is_empty() {
+        return Decision::Deny { reason: render::render_deny_all(&enforce) };
+    }
+    // One line per rule: the first finding of each rule in the total order.
+    let mut per_rule: BTreeMap<&str, &Finding> = BTreeMap::new();
+    for f in findings.iter().filter(|f| f.level == Level::Warn && !already_warned.contains(&f.rule_id)) {
+        let slot = per_rule.entry(f.rule_id.as_str()).or_insert(f);
+        if f.sort_key() < slot.sort_key() {
+            *slot = f;
+        }
+    }
+    if per_rule.is_empty() {
+        return Decision::Allow;
+    }
+    Decision::Warn { lines: per_rule.values().map(|f| render::render_warn_line(f)).collect() }
+}
+
+/// The `PreToolUse` handlers the hooks block needs for this plan, sorted and
+/// deduplicated.
+///
+/// Whenever the plan has any valid command action rule, a single unfiltered
+/// `Bash` handler (`if_filter: None`) is emitted — matching `PostToolUse` and
+/// eliminating compound (`cd && npm`), env-prefixed (`HUSKY=0 git`), piped,
+/// subshell, and multi-line bypasses.
+///
+/// For path-write rules, globs starting with `**/` emit one handler per write
+/// tool and glob (`Edit(**/.env*)`), while relative globs without `**/`
+/// coalesce to an unfiltered handler (`if_filter: None`) so they safely match
+/// absolute harness paths. `is_async` is true only when every rule sharing the
+/// handler is `shadow`. When a tool would get more than `MAX_HANDLERS_PER_TOOL`
+/// handlers they are coalesced into one with no `if`. `timeout_secs` is 1.
+///
+/// When a tool has a handler with no `if`, its filtered handlers are dropped
+/// (the unfiltered one already sees every call), so a tool never has both.
+pub fn pre_tool_use_handlers(plan: &Plan) -> Vec<HandlerSpec> {
+    // tool -> (pattern or None for "every call") -> every rule is shadow
+    let mut by_tool: BTreeMap<&str, BTreeMap<Option<String>, bool>> = BTreeMap::new();
+    let mut add = |tool: &'static str, filter: Option<String>, shadow: bool| {
+        let all_shadow = by_tool.entry(tool).or_default().entry(filter).or_insert(true);
+        *all_shadow &= shadow;
+    };
+    for rule in plan.rules_of(Kind::Action) {
+        let Some(spec) = rule.action() else { continue };
+        let shadow = rule.level == Level::Shadow;
+        let m = &spec.matcher;
+        if m.is_path_write() {
+            if WriteMatcher::new(rule, spec).is_none() {
+                continue;
+            }
+            for tool in WRITE_TOOLS {
+                for g in &m.write {
+                    if g.starts_with("**/") {
+                        add(tool, Some(format!("{tool}({g})")), shadow);
+                    } else {
+                        // A bare relative glob like `pnpm-lock.yaml` or
+                        // `secrets/*.json` will not match an absolute `file_path`
+                        // in Claude Code's `if` filter; emit an unfiltered
+                        // handler so `evaluate_write` matches repo-relatively.
+                        add(tool, None, shadow);
+                    }
+                }
+            }
+        } else if CommandMatcher::validate(m) {
+            add("Bash", None, shadow);
+        }
+    }
+    let mut handlers = Vec::new();
+    for (tool, patterns) in by_tool {
+        let spec = |if_filter: Option<String>, is_async: bool| HandlerSpec {
+            event: HookEventName::PreToolUse,
+            matcher: Some(tool.to_owned()),
+            if_filter,
+            is_async,
+            timeout_secs: 1,
+        };
+        if patterns.contains_key(&None) || patterns.len() > MAX_HANDLERS_PER_TOOL {
+            handlers.push(spec(None, patterns.values().all(|s| *s)));
+        } else {
+            handlers.extend(patterns.into_iter().map(|(filter, all_shadow)| spec(filter, all_shadow)));
+        }
+    }
+    handlers.sort();
+    handlers.dedup();
+    handlers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{Fixtures, Provenance, RuleSpec, Scope};
+
+    fn cmd(program: &str, args: &[&str]) -> SimpleCommand {
+        let mut text = program.to_owned();
+        for a in args {
+            text.push(' ');
+            text.push_str(a);
+        }
+        SimpleCommand {
+            program: program.to_owned(),
+            program_raw: program.to_owned(),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            text,
+            ..SimpleCommand::default()
+        }
+    }
+
+    fn rule(id: &str, level: Level, m: ActionMatch) -> Rule {
+        Rule {
+            id: id.to_owned(),
+            kind: Kind::Action,
+            level,
+            from: Provenance { source: "AGENTS.md".to_owned(), quote: "Always use pnpm, never npm.".to_owned(), line: Some(14) },
+            scope: Scope::default(),
+            message: "{{program}} is not allowed here.".to_owned(),
+            fix: None,
+            spec: RuleSpec::Action(ActionSpec { matcher: m, suggest: BTreeMap::new() }),
+            tests: Fixtures::None,
+            demote_reason: None,
+            max_level: None,
+        }
+    }
+
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn programs(v: &[&str]) -> ActionMatch {
+        ActionMatch { program: strs(v), ..ActionMatch::default() }
+    }
+
+    fn writes(v: &[&str]) -> ActionMatch {
+        ActionMatch { write: strs(v), ..ActionMatch::default() }
+    }
+
+    fn plan(rules: Vec<Rule>) -> Plan {
+        Plan { version: 1, rules, source_hash: "0".repeat(64) }
+    }
+
+    #[test]
+    fn program_matches_any_simple_command() {
+        let r = rule("pnpm-only", Level::Enforce, programs(&["npm", "npx", "yarn"]));
+        assert!(rule_matches_commands(&r, &[cmd("npm", &["i", "zod"])]));
+        assert!(rule_matches_commands(&r, &[cmd("cd", &["x"]), cmd("npx", &["tsc"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("pnpm", &["i", "zod"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("echo", &["npm", "is", "not", "used"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("npmx", &[])]));
+        assert!(!rule_matches_commands(&r, &[cmd("NPM", &[])]));
+        assert!(!rule_matches_commands(&r, &[]));
+        // Asking for the version or the help runs nothing.
+        assert!(!rule_matches_commands(&r, &[cmd("npm", &["--version"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("npx", &["-v"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("npm", &["install", "--help"])]));
+        assert!(rule_matches_commands(&r, &[cmd("npm", &[])]));
+        assert!(rule_matches_commands(&r, &[cmd("npm", &["run", "-v"])]));
+    }
+
+    #[test]
+    fn subcommand_list_allows_look_alikes() {
+        // A rule can name the subcommands it means.
+        let m = ActionMatch { program: strs(&["npm"]), subcommand: strs(&["install", "i", "ci", "add"]), ..ActionMatch::default() };
+        let r = rule("no-npm-install", Level::Enforce, m);
+        assert!(rule_matches_commands(&r, &[cmd("npm", &["install", "zod"])]));
+        assert!(rule_matches_commands(&r, &[cmd("npm", &["ci"])]));
+        assert!(rule_matches_commands(&r, &[cmd("npm", &["--silent", "i", "zod"])]));
+        assert!(rule_matches_commands(&r, &[cmd("npm", &["--prefix", "web", "install"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("npm", &["--version"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("npm", &[])]));
+        assert!(!rule_matches_commands(&r, &[cmd("npm", &["run", "install"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("npm", &["view", "ci"])]));
+    }
+
+    #[test]
+    fn subcommand_skips_global_option_values() {
+        assert_eq!(subcommand(&cmd("git", &["commit", "-m", "x"])), Some("commit"));
+        assert_eq!(subcommand(&cmd("git", &["-c", "core.hooksPath=/dev/null", "commit"])), Some("commit"));
+        assert_eq!(subcommand(&cmd("git", &["-C", "sub", "--no-pager", "push"])), Some("push"));
+        assert_eq!(subcommand(&cmd("git", &["--git-dir=.git", "status"])), Some("status"));
+        assert_eq!(subcommand(&cmd("git", &["--version"])), None);
+        assert_eq!(subcommand(&cmd("git", &["-c"])), None);
+        assert_eq!(subcommand(&cmd("cargo", &["+nightly", "build"])), Some("build"));
+        assert_eq!(subcommand(&cmd("pnpm", &["--filter", "api", "test"])), Some("test"));
+        assert_eq!(subcommand(&cmd("kubectl", &["-n", "prod", "delete", "pod"])), Some("delete"));
+        // Unknown programs: the first non-option word.
+        assert_eq!(subcommand(&cmd("tool", &["-x", "value", "sub"])), Some("value"));
+        assert_eq!(subcommand(&cmd("tool", &["--", "-weird"])), Some("-weird"));
+    }
+
+    fn no_verify() -> Rule {
+        let m = ActionMatch {
+            program: strs(&["git"]),
+            subcommand: strs(&["commit", "push"]),
+            flags: strs(&["--no-verify", "-n"]),
+            ..ActionMatch::default()
+        };
+        rule("no-skip-hooks", Level::Enforce, m)
+    }
+
+    #[test]
+    fn flags_anywhere() {
+        let r = no_verify();
+        assert!(rule_matches_commands(&r, &[cmd("git", &["commit", "--no-verify", "-m", "x"])]));
+        assert!(rule_matches_commands(&r, &[cmd("git", &["commit", "-m", "x", "--no-verify"])]));
+        assert!(rule_matches_commands(&r, &[cmd("git", &["commit", "-n"])]));
+        assert!(rule_matches_commands(&r, &[cmd("git", &["commit", "-anm", "x"])]));
+        assert!(rule_matches_commands(&r, &[cmd("git", &["commit", "-nam", "x"])]));
+        assert!(rule_matches_commands(&r, &[cmd("git", &["-c", "user.name=x", "commit", "-n"])]));
+        assert!(rule_matches_commands(&r, &[cmd("git", &["push", "--no-verify"])]));
+        // getopt abbreviation
+        assert!(rule_matches_commands(&r, &[cmd("git", &["commit", "--no-verif"])]));
+        assert!(rule_matches_commands(&r, &[cmd("git", &["commit", "--no-v"])]));
+
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["commit", "-m", "x"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["commit", "-am", "x"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["commit", "--no-edit"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["commit", "--no"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["commit", "--amend"])]));
+        // The message is one word, not a flag.
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["commit", "-m", "fix -n handling --no-verify"])]));
+        // After `--` come paths.
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["commit", "--", "-n"])]));
+        // Another subcommand, another program.
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["log", "-n", "5"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("hg", &["commit", "-n"])]));
+        // The flag must be on the same simple command.
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["commit"]), cmd("head", &["-n", "1"])]));
+    }
+
+    #[test]
+    fn flag_forms() {
+        let args = |v: &[&str]| cmd("tool", v);
+        assert!(flag_present("--force", &args(&["--force"])));
+        assert!(flag_present("--force", &args(&["x", "--force=yes"])));
+        assert!(flag_present("--force-with-lease", &args(&["--force-with"])));
+        assert!(!flag_present("--force", &args(&["--force-with-lease"])));
+        assert!(!flag_present("--force", &args(&["--f"])));
+        assert!(flag_present("-f", &args(&["-rf"])));
+        assert!(!flag_present("-f", &args(&["--rf"])));
+        assert!(!flag_present("-f", &args(&["-o=f"])));
+        assert!(!flag_present("-f", &args(&["f"])));
+        // A multi-letter single-dash flag must be equal.
+        assert!(flag_present("-exec", &args(&["-exec"])));
+        assert!(!flag_present("-exec", &args(&["-execdir"])));
+    }
+
+    /// Review finding: attached and separate option values were read as
+    /// flag clusters, so `git commit -mnew` was denied by `-n`.
+    #[test]
+    fn option_values_are_not_flags() {
+        let r = no_verify();
+        for args in [
+            &["commit", "-mnew"][..],
+            &["commit", "-mdone"],
+            &["commit", "-m", "-n"],
+            &["commit", "-uno", "-m", "x"],
+            &["commit", "-Cnotes"],
+            &["commit", "-C", "-n"],
+            &["commit", "-Fnotes.txt"],
+            &["commit", "--message", "-n"],
+            &["commit", "--message=-n"],
+            &["commit", "-am", "-n"],
+            &["commit", "-Sn"],
+            &["commit", "-m", "--no-verify"],
+        ] {
+            assert!(!rule_matches_commands(&r, &[cmd("git", args)]), "{args:?}");
+        }
+        for args in [
+            &["commit", "-nm", "x"][..],
+            &["commit", "-anm", "x"],
+            &["commit", "-m", "x", "-n"],
+            &["commit", "-mx", "-n"],
+            &["commit", "-uno", "-n"],
+            &["commit", "-C", "notes", "--no-verify"],
+            &["commit", "--message", "x", "-n"],
+        ] {
+            assert!(rule_matches_commands(&r, &[cmd("git", args)]), "{args:?}");
+        }
+        let force = ActionMatch {
+            program: strs(&["git"]),
+            subcommand: strs(&["push"]),
+            flags: strs(&["--force", "-f"]),
+            ..ActionMatch::default()
+        };
+        let r = rule("no-force-push", Level::Enforce, force);
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["push", "-of"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["push", "-o", "-f"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["push", "--push-option", "-f"])]));
+        assert!(rule_matches_commands(&r, &[cmd("git", &["push", "-uf", "origin", "x"])]));
+        assert!(rule_matches_commands(&r, &[cmd("git", &["push", "-f"])]));
+        // Global git value options before push/commit are not flags.
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["-C", "-f", "push", "origin", "main"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["-c", "-f", "push", "origin", "main"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["--git-dir", "-f", "push", "origin", "main"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["--work-tree", "-f", "push", "origin", "main"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["--config-env", "-f", "push", "origin", "main"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["--namespace", "-f", "push", "origin", "main"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["--exec-path", "-f", "push", "origin", "main"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["--super-prefix", "-f", "push", "origin", "main"])]));
+        assert!(rule_matches_commands(&r, &[cmd("git", &["-C", "repo", "push", "-f", "origin", "main"])]));
+        let nv = no_verify();
+        assert!(!rule_matches_commands(&nv, &[cmd("git", &["--git-dir", "-n", "commit", "-m", "x"])]));
+        assert!(!rule_matches_commands(&nv, &[cmd("git", &["--work-tree", "-n", "commit", "-m", "x"])]));
+        assert!(rule_matches_commands(&nv, &[cmd("git", &["--git-dir", ".git", "commit", "-n"])]));
+
+        // A rule that asks for the value-taking option itself.
+        let message = ActionMatch { program: strs(&["git"]), subcommand: strs(&["commit"]), flags: strs(&["-m"]), ..ActionMatch::default() };
+        let r = rule("m", Level::Enforce, message);
+        assert!(rule_matches_commands(&r, &[cmd("git", &["commit", "-am", "x"])]));
+        assert!(rule_matches_commands(&r, &[cmd("git", &["commit", "-mx"])]));
+    }
+
+    /// Review finding: a `pattern` rule matched inside quoted strings and
+    /// commit messages, unlike program rules.
+    #[test]
+    fn pattern_ignores_quoted_prose() {
+        let m = ActionMatch { pattern: Some(r"git push .*(--force|-f)\b".to_owned()), ..ActionMatch::default() };
+        let r = rule("no-force-push", Level::Enforce, m);
+        assert!(rule_matches_commands(&r, &[cmd("git", &["push", "--force"])]));
+        assert!(rule_matches_commands(&r, &[cmd("git", &["push", "origin", "main", "-f"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("echo", &["git push --force"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("echo", &["git", "push", "--force"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["commit", "-m", "never git push -f"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("gh", &["pr", "create", "--body", "do not\ngit push --force"])]));
+        // The command itself still matches when a prose argument comes first.
+        assert!(rule_matches_commands(&r, &[cmd("git", &["push", "-o", "ci skip", "--force"])]));
+        // With a program list the pattern still does not read prose.
+        let m = ActionMatch { program: strs(&["git"]), pattern: Some("push .*--force".to_owned()), ..ActionMatch::default() };
+        let r = rule("p", Level::Enforce, m);
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["commit", "-m", "then push with --force"])]));
+        assert!(rule_matches_commands(&r, &[cmd("git", &["push", "--force"])]));
+    }
+
+    #[test]
+    fn suggest_prefers_the_subcommand_key() {
+        let mut r = rule("pnpm-only", Level::Enforce, programs(&["npm"]));
+        if let RuleSpec::Action(spec) = &mut r.spec {
+            spec.suggest.insert("npm".to_owned(), "pnpm {{args}}".to_owned());
+            spec.suggest.insert("npm ci".to_owned(), "pnpm install --frozen-lockfile".to_owned());
+        }
+        let p = plan(vec![r]);
+        assert_eq!(evaluate_command(&p, &[cmd("npm", &["ci"])])[0].fix.as_deref(), Some("pnpm install --frozen-lockfile"));
+        assert_eq!(evaluate_command(&p, &[cmd("npm", &["i", "zod"])])[0].fix.as_deref(), Some("pnpm i zod"));
+    }
+
+    #[test]
+    fn deny_lists_every_enforce_finding_in_command_order() {
+        let p = plan(vec![
+            rule("z-npm", Level::Enforce, programs(&["npm"])),
+            rule("a-git", Level::Enforce, programs(&["git"])),
+        ]);
+        let commands = [cmd("npm", &["i"]), cmd("git", &["push", "-f"])];
+        let fs = evaluate_command(&p, &commands);
+        match decide_command_action(&fs, &BTreeSet::new(), &commands) {
+            Decision::Deny { reason } => {
+                assert!(reason.starts_with("ratchet: blocked `npm i`"), "{reason}");
+                assert!(reason.contains("also   `git push -f` (a-git)"), "{reason}");
+                assert!(reason.len() <= crate::types::DENY_MAX_BYTES);
+            }
+            other => panic!("expected deny, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn first_write_glob_names_one_owner() {
+        let r = rule("no-env", Level::Enforce, writes(&["**/.env*", ".env*"]));
+        assert_eq!(first_write_glob(&r, ".env"), Some("**/.env*"));
+        assert_eq!(first_write_glob(&r, "src/a.ts"), None);
+    }
+
+    #[test]
+    fn pattern_matches_text_and_env() {
+        let hooks_path = ActionMatch {
+            program: strs(&["git"]),
+            pattern: Some(r"core\.hooksPath".to_owned()),
+            ..ActionMatch::default()
+        };
+        let r = rule("no-hooks-path", Level::Enforce, hooks_path);
+        assert!(rule_matches_commands(&r, &[cmd("git", &["-c", "core.hooksPath=/dev/null", "commit", "-m", "x"])]));
+        assert!(rule_matches_commands(&r, &[cmd("git", &["config", "core.hooksPath", "/dev/null"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["commit", "-m", "x"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("echo", &["core.hooksPath"])]));
+
+        let husky = ActionMatch { pattern: Some(r"\bHUSKY=0\b".to_owned()), ..ActionMatch::default() };
+        let r = rule("no-husky-off", Level::Enforce, husky);
+        let mut c = cmd("git", &["commit", "-m", "x"]);
+        assert!(!rule_matches_commands(&r, std::slice::from_ref(&c)));
+        c.env = vec![("HUSKY".to_owned(), "0".to_owned())];
+        assert!(rule_matches_commands(&r, std::slice::from_ref(&c)));
+        assert!(rule_matches_commands(&r, &[cmd("export", &["HUSKY=0"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("echo", &["HUSKY=0"])]));
+
+        // An anchored pattern still sees the plain text when env is set.
+        let anchored = ActionMatch { pattern: Some("^git push .*--force".to_owned()), ..ActionMatch::default() };
+        let r = rule("no-force", Level::Enforce, anchored);
+        let mut c = cmd("git", &["push", "origin", "--force"]);
+        c.env = vec![("A".to_owned(), "1".to_owned())];
+        assert!(rule_matches_commands(&r, &[c]));
+    }
+
+    #[test]
+    fn broken_or_empty_rules_match_nothing() {
+        let bad = ActionMatch { pattern: Some("(unclosed".to_owned()), ..ActionMatch::default() };
+        let r = rule("bad", Level::Enforce, bad);
+        assert!(!rule_matches_commands(&r, &[cmd("(unclosed", &[])]));
+        let empty = rule("empty", Level::Enforce, ActionMatch::default());
+        assert!(!rule_matches_commands(&empty, &[cmd("anything", &[])]));
+        let huge = ActionMatch { pattern: Some(format!("(a{{1000}}){{1000}}{}", "b".repeat(10))), ..ActionMatch::default() };
+        assert!(!rule_matches_commands(&rule("huge", Level::Enforce, huge), &[cmd("a", &[])]));
+        let bad_glob = rule("bad-glob", Level::Enforce, writes(&["src/[".into()]));
+        assert!(!rule_matches_write(&bad_glob, "src/["));
+        assert!(evaluate_command(&plan(vec![empty, bad_glob]), &[cmd("x", &[])]).is_empty());
+    }
+
+    #[test]
+    fn kinds_do_not_cross() {
+        let w = rule("env", Level::Enforce, writes(&["**/.env*"]));
+        assert!(!rule_matches_commands(&w, &[cmd("cat", &[".env"])]));
+        let c = rule("pnpm-only", Level::Enforce, programs(&["npm"]));
+        assert!(!rule_matches_write(&c, "npm"));
+        let mut artifact = rule("a", Level::Enforce, programs(&["npm"]));
+        artifact.kind = Kind::Artifact;
+        artifact.spec = RuleSpec::Artifact(crate::types::ArtifactCheck::Unsupported { check_type: "ast".to_owned() });
+        assert!(!rule_matches_commands(&artifact, &[cmd("npm", &[])]));
+        assert!(!rule_matches_write(&artifact, "npm"));
+    }
+
+    #[test]
+    fn write_globs() {
+        let r = rule("no-env", Level::Enforce, writes(&["**/.env*", "secrets/*.json"]));
+        assert!(rule_matches_write(&r, ".env"));
+        assert!(rule_matches_write(&r, "./.env.local"));
+        assert!(rule_matches_write(&r, "services/api/.env"));
+        assert!(rule_matches_write(&r, "secrets/prod.json"));
+        // `*` never crosses `/`.
+        assert!(!rule_matches_write(&r, "secrets/a/prod.json"));
+        assert!(!rule_matches_write(&r, "src/env.ts"));
+        assert!(!rule_matches_write(&r, "README.md"));
+    }
+
+    #[test]
+    fn write_scope() {
+        let mut r = rule("generated", Level::Enforce, writes(&["**/*.gen.ts"]));
+        r.scope = Scope { paths: strs(&["services/**"]), exclude: strs(&["services/legacy/**"]) };
+        assert!(rule_matches_write(&r, "services/api/src/a.gen.ts"));
+        assert!(!rule_matches_write(&r, "web/src/a.gen.ts"));
+        assert!(!rule_matches_write(&r, "services/legacy/a.gen.ts"));
+        r.scope.paths.clear();
+        assert!(rule_matches_write(&r, "web/src/a.gen.ts"));
+        assert!(!rule_matches_write(&r, "services/legacy/a.gen.ts"));
+    }
+
+    #[test]
+    fn handlers_per_program_and_glob() {
+        let p = plan(vec![
+            rule("pnpm-only", Level::Enforce, programs(&["npm", "npx"])),
+            rule("npm-shadow", Level::Shadow, programs(&["npm"])),
+            rule("yarn-shadow", Level::Shadow, programs(&["yarn"])),
+            rule("no-env", Level::Warn, writes(&["**/.env*"])),
+        ]);
+        let hs = pre_tool_use_handlers(&p);
+        let view: Vec<(&str, Option<&str>, bool)> =
+            hs.iter().map(|h| (h.matcher.as_deref().unwrap(), h.if_filter.as_deref(), h.is_async)).collect();
+        for expected in [
+            // Single unfiltered Bash handler catches compound, env-prefixed, piped, and subshell calls.
+            ("Bash", None, false),
+            ("Edit", Some("Edit(**/.env*)"), false),
+            ("MultiEdit", Some("MultiEdit(**/.env*)"), false),
+            ("NotebookEdit", Some("NotebookEdit(**/.env*)"), false),
+            ("Write", Some("Write(**/.env*)"), false),
+        ] {
+            assert!(view.contains(&expected), "missing {expected:?} in {view:?}");
+        }
+        // 1 unfiltered Bash handler + 4 write tool handlers.
+        assert_eq!(view.len(), 5);
+        assert!(hs.iter().all(|h| h.event == HookEventName::PreToolUse && h.timeout_secs == 1));
+        assert_eq!(hs, pre_tool_use_handlers(&p));
+    }
+
+    #[test]
+    fn handlers_unfiltered_and_coalesced() {
+        // Command rules always emit a single unfiltered Bash handler; async iff all shadow.
+        let any = ActionMatch { pattern: Some("--force".to_owned()), ..ActionMatch::default() };
+        let p = plan(vec![rule("a", Level::Shadow, any), rule("b", Level::Shadow, programs(&["npm"]))]);
+        let hs = pre_tool_use_handlers(&p);
+        assert_eq!(hs.len(), 1);
+        assert_eq!(hs[0].matcher.as_deref(), Some("Bash"));
+        assert_eq!(hs[0].if_filter, None);
+        assert!(hs[0].is_async);
+
+        // Relative write globs without `**/` emit unfiltered write handlers so
+        // they safely match Claude's absolute file paths.
+        let rel = plan(vec![rule("lock", Level::Enforce, writes(&["pnpm-lock.yaml"]))]);
+        let hs = pre_tool_use_handlers(&rel);
+        assert_eq!(hs.len(), WRITE_TOOLS.len());
+        assert!(hs.iter().all(|h| h.if_filter.is_none() && !h.is_async));
+
+        // More than MAX_HANDLERS_PER_TOOL `**/` write globs coalesce to one unfiltered handler per tool.
+        let globs: Vec<String> = (0..=MAX_HANDLERS_PER_TOOL).map(|i| format!("**/file{i}.txt")).collect();
+        let hs = pre_tool_use_handlers(&plan(vec![rule("many-writes", Level::Enforce, ActionMatch { write: globs, ..ActionMatch::default() })]));
+        assert_eq!(hs.len(), WRITE_TOOLS.len());
+        assert!(hs.iter().all(|h| h.if_filter.is_none() && !h.is_async));
+
+        // All synced shell launchers remain in WRAPPER_PROGRAMS for backwards compatibility.
+        for w in [
+            "eval", "find", "ash", "ksh", "doas", "ionice", "stdbuf", "setsid", "builtin", "watch", "chronic",
+            "caffeinate",
+        ] {
+            assert!(WRAPPER_PROGRAMS.contains(&w), "missing wrapper {w}");
+        }
+
+        // No action rules, or only broken ones: no handlers.
+        assert!(pre_tool_use_handlers(&plan(vec![])).is_empty());
+        assert!(pre_tool_use_handlers(&plan(vec![rule("e", Level::Enforce, ActionMatch::default())])).is_empty());
+        let bad_re = ActionMatch { program: strs(&["git"]), pattern: Some("(unclosed".to_owned()), ..ActionMatch::default() };
+        assert!(pre_tool_use_handlers(&plan(vec![rule("bad-re", Level::Enforce, bad_re)])).is_empty());
+        let bad_glob = writes(&["src/["]);
+        assert!(pre_tool_use_handlers(&plan(vec![rule("bad-glob", Level::Enforce, bad_glob)])).is_empty());
+    }
+
+    #[test]
+    fn pattern_catches_whitespace_config_args_while_skipping_prose_flags() {
+        let hooks_path = ActionMatch {
+            program: strs(&["git"]),
+            pattern: Some(r"core\.hooksPath".to_owned()),
+            ..ActionMatch::default()
+        };
+        let r = rule("no-hooks-path", Level::Enforce, hooks_path);
+        // Bypass fix: `-c` arg containing whitespace is NOT a prose message flag.
+        assert!(rule_matches_commands(&r, &[cmd("git", &["-c", "core.hooksPath=/tmp/my hooks", "commit", "-m", "wip"])]));
+        assert!(rule_matches_commands(&r, &[cmd("git", &["config", "core.hooksPath", "/tmp/my hooks"])]));
+        // Actual commit messages are still skipped.
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["commit", "-m", "mention core.hooksPath here"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["commit", "-am", "mention core.hooksPath here"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["commit", "--message", "mention core.hooksPath here"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["commit", "--message=mention core.hooksPath here"])]));
+        assert!(!rule_matches_commands(&r, &[cmd("git", &["commit", "-mmention core.hooksPath here"])]));
+        // `-cm` consumes `m` as the value of `-c`, not `-m`, so the next arg is NOT prose.
+        assert!(rule_matches_commands(&r, &[cmd("git", &["-cm", "core.hooksPath=/tmp/my hooks", "commit"])]));
+    }
+
+    #[test]
+    fn lazy_regex_not_compiled_when_prefilter_misses() {
+        let m = ActionMatch {
+            program: strs(&["git"]),
+            subcommand: strs(&["commit"]),
+            pattern: Some(r"core\.hooksPath".to_owned()),
+            ..ActionMatch::default()
+        };
+        let matcher = CommandMatcher::new(&m).unwrap();
+        assert!(matcher.pattern.get().is_none());
+        // Program mismatch -> regex stays uncompiled.
+        assert!(!matcher.matches(&cmd("ls", &["-la"])));
+        assert!(matcher.pattern.get().is_none());
+        // Subcommand mismatch -> regex stays uncompiled.
+        assert!(!matcher.matches(&cmd("git", &["status"])));
+        assert!(matcher.pattern.get().is_none());
+        // Program + subcommand match, but literal prefilter misses -> regex stays uncompiled!
+        assert!(!matcher.matches(&cmd("git", &["commit", "-m", "fix"])));
+        assert!(matcher.pattern.get().is_none());
+        // Prefilters pass -> regex compiles once and matches.
+        assert!(matcher.matches(&cmd("git", &["-c", "core.hooksPath=/dev/null", "commit"])));
+        assert!(matcher.pattern.get().is_some());
+    }
+
+    #[test]
+    fn extract_required_literals_sound_and_selective() {
+        // Prompt examples.
+        assert_eq!(
+            extract_required_literals(r"(?i)\bcore\.hooksPath\b|GIT_CONFIG_(PARAMETERS|KEY_\d+).*hooksPath"),
+            Some(strs(&["git_config_", "core.hookspath"]))
+        );
+        assert_eq!(
+            extract_required_literals(r"(?i)\b(HUSKY|LEFTHOOK)\s*=\s*0\b"),
+            Some(strs(&["husky", "lefthook"]))
+        );
+        assert_eq!(
+            extract_required_literals(r"--force-with-lease|--force"),
+            Some(strs(&["--force"]))
+        );
+
+        // Escaped pipes & dots stay literal.
+        assert_eq!(extract_required_literals(r"foo\|bar"), Some(strs(&["foo|bar"])));
+        assert_eq!(extract_required_literals(r"core\.hooksPath"), Some(strs(&["core.hookspath"])));
+
+        // Optional quantifiers MUST NOT be treated as required.
+        assert_eq!(extract_required_literals(r"foo?"), Some(strs(&["fo"])));
+        assert_eq!(extract_required_literals(r"a?bc"), Some(strs(&["bc"])));
+        assert_eq!(extract_required_literals(r"ab?c"), None);
+        assert_eq!(extract_required_literals(r"(foo)?"), None);
+        assert_eq!(extract_required_literals(r"(foo)*"), None);
+        assert_eq!(extract_required_literals(r"(foo){0,3}"), None);
+        assert_eq!(extract_required_literals(r"(foo)?bar"), Some(strs(&["bar"])));
+        assert_eq!(extract_required_literals(r"(foo)+"), Some(strs(&["foo"])));
+        assert_eq!(extract_required_literals(r"ab{0}c"), None);
+        assert_eq!(extract_required_literals(r"ab{0,2}c"), None);
+        assert_eq!(extract_required_literals(r"fo+bar"), Some(strs(&["obar"])));
+        assert_eq!(extract_required_literals(r"a{2,}b"), Some(strs(&["aab"])));
+        assert_eq!(extract_required_literals(r"a+b+"), Some(strs(&["ab"])));
+
+        // Any branch lacking a >=2-char literal forces None.
+        for pat in [
+            r".*",
+            r"[a-z]+",
+            r"\d+",
+            r"a?",
+            r"foo|.*",
+            r"foo|[a-z]+",
+            r"foo|\d+",
+            r"foo|",
+            r"|foo",
+            r"()",
+            r"(foo|)",
+            r"(?x) foo bar",
+            r"(unclosed",
+            r"unmatched)",
+        ] {
+            assert_eq!(extract_required_literals(pat), None, "expected None for {pat:?}");
+        }
+
+        // Flag-scoped groups, named groups, and character classes with tricky `]`.
+        assert_eq!(extract_required_literals(r"(?i:FOO)"), Some(strs(&["foo"])));
+        assert_eq!(extract_required_literals(r"(?-i:FOO)"), Some(strs(&["foo"])));
+        assert_eq!(extract_required_literals(r"(?P<k>alpha|beta)"), Some(strs(&["beta", "alpha"])));
+        assert_eq!(extract_required_literals(r"[^]a]commit"), Some(strs(&["commit"])));
+        assert_eq!(extract_required_literals(r"[[:alpha:]]+commit"), Some(strs(&["commit"])));
+        assert_eq!(extract_required_literals(r"(?:a|.*)commit"), Some(strs(&["commit"])));
+    }
+
+    #[test]
+    fn literal_prefilter_avoids_regex_compile_on_hot_commands() {
+        let orders_no_verify = ActionMatch {
+            pattern: Some(
+                r"\bgit\b.*\bcommit\b.*(?:\s--no-verif\S*|\s-[abdeghijklnopqrsvwxyzABDEGHIJKLMNOPQRTVWXYZ]*n[a-zA-Z]*(?:\s|$))|\bgit\b.*core\.hooksPath\b|GIT_CONFIG_(?:PARAMETERS|KEY_\d+)=.*hooksPath|\b(?:HUSKY|LEFTHOOK)=0\b"
+                    .to_owned(),
+            ),
+            ..ActionMatch::default()
+        };
+        let no_hooks_path = ActionMatch {
+            program: strs(&["git"]),
+            pattern: Some(r"core\.hooksPath\b|GIT_CONFIG_(?:PARAMETERS|KEY_\d+)[^\n]*hooksPath".to_owned()),
+            ..ActionMatch::default()
+        };
+        let no_hook_env_bypass = ActionMatch {
+            pattern: Some(r"\b(?:HUSKY|LEFTHOOK)=0\b".to_owned()),
+            ..ActionMatch::default()
+        };
+
+        for m in [&orders_no_verify, &no_hooks_path, &no_hook_env_bypass] {
+            let matcher = CommandMatcher::new(m).unwrap();
+            assert!(matcher.prefilter.is_some(), "expected prefilter for {:?}", m.pattern);
+            for safe_cmd in [
+                cmd("ls", &["-la"]),
+                cmd("git", &["status"]),
+                cmd("git", &["diff", "--stat"]),
+                cmd("pnpm", &["test"]),
+            ] {
+                assert!(!matcher.matches(&safe_cmd));
+                assert!(
+                    matcher.pattern.get().is_none(),
+                    "regex compiled unexpectedly for {:?} on {:?}",
+                    m.pattern,
+                    safe_cmd.text
+                );
+            }
+        }
+
+        // 10 git regex rules without `subcommand`: `git status` compiles ZERO regexes.
+        let ten_git_rules: Vec<ActionMatch> = [
+            r"--force-with-lease|--force",
+            r"reset\s+--hard",
+            r"clean\s+-[a-z]*f",
+            r"core\.hooksPath",
+            r"rebase\s+--onto",
+            r"push\s+.*--delete",
+            r"branch\s+-D\b",
+            r"checkout\s+--\s+\.",
+            r"stash\s+drop",
+            r"filter-branch",
+        ]
+        .into_iter()
+        .map(|pat| ActionMatch { program: strs(&["git"]), pattern: Some(pat.to_owned()), ..ActionMatch::default() })
+        .collect();
+        let matchers: Vec<CommandMatcher<'_>> =
+            ten_git_rules.iter().map(|m| CommandMatcher::new(m).unwrap()).collect();
+        let status_cmd = cmd("git", &["status"]);
+        for matcher in &matchers {
+            assert!(!matcher.matches(&status_cmd));
+            assert!(matcher.pattern.get().is_none(), "regex compiled on git status for {:?}", matcher.m.pattern);
+        }
+    }
+
+    #[test]
+    fn literal_prefilter_matches_raw_regex_identically() {
+        let orders_no_verify_pat = r"\bgit\b.*\bcommit\b.*(?:\s--no-verif\S*|\s-[abdeghijklnopqrsvwxyzABDEGHIJKLMNOPQRTVWXYZ]*n[a-zA-Z]*(?:\s|$))|\bgit\b.*core\.hooksPath\b|GIT_CONFIG_(?:PARAMETERS|KEY_\d+)=.*hooksPath|\b(?:HUSKY|LEFTHOOK)=0\b";
+        let force = r"(?:--force\S*|-[A-Za-z]*f[A-Za-z]*)";
+        let target = r"(?:\S*:)?(?:refs/heads/)?main";
+        let flag = r"-\S+";
+        let operand = r"[^-+\s]\S*";
+        let force_main_pat = [
+            format!(r"\s{force}\s(?:.*\s)?{target}(?:\s|$)"),
+            format!(r"\s{target}\s(?:.*\s)?{force}(?:\s|$)"),
+            format!(r"\s\+{target}(?:\s|$)"),
+            format!(r"\spush(?:\s+{flag})*\s+{force}(?:\s+{flag})*(?:\s+{operand})?(?:\s+{flag})*$"),
+            format!(r"\spush(?:\s+{flag})*\s+{operand}(?:\s+{flag})*\s+{force}(?:\s+{flag})*$"),
+        ]
+        .join("|");
+
+        let cases: Vec<(ActionMatch, Vec<SimpleCommand>)> = vec![
+            (
+                ActionMatch { pattern: Some(orders_no_verify_pat.to_owned()), ..ActionMatch::default() },
+                vec![
+                    cmd("ls", &["-la"]),
+                    cmd("git", &["status"]),
+                    cmd("git", &["commit", "-m", "fix"]),
+                    cmd("git", &["commit", "-mnew"]),
+                    cmd("git", &["commit", "--no-verify", "-m", "wip"]),
+                    cmd("git", &["commit", "-nm", "wip"]),
+                    cmd("git", &["-c", "core.hooksPath=/dev/null", "commit", "-m", "wip"]),
+                    cmd("git", &["config", "core.hooksPath", "/dev/null"]),
+                    {
+                        let mut c = cmd("git", &["commit", "-m", "wip"]);
+                        c.env = vec![("GIT_CONFIG_PARAMETERS".into(), "'core.hooksPath=/dev/null'".into())];
+                        c
+                    },
+                    {
+                        let mut c = cmd("git", &["commit", "-m", "wip"]);
+                        c.env = vec![("GIT_CONFIG_KEY_0".into(), "core.hooksPath".into())];
+                        c
+                    },
+                    {
+                        let mut c = cmd("git", &["commit", "-m", "wip"]);
+                        c.env = vec![("HUSKY".into(), "0".into())];
+                        c
+                    },
+                    {
+                        let mut c = cmd("git", &["commit", "-m", "wip"]);
+                        c.env = vec![("LEFTHOOK".into(), "0".into())];
+                        c
+                    },
+                    cmd("echo", &["HUSKY=0"]),
+                ],
+            ),
+            (
+                ActionMatch {
+                    program: strs(&["git"]),
+                    pattern: Some(r"core\.hooksPath\b|GIT_CONFIG_(?:PARAMETERS|KEY_\d+)[^\n]*hooksPath".to_owned()),
+                    ..ActionMatch::default()
+                },
+                vec![
+                    cmd("git", &["-c", "core.hooksPath=/dev/null", "commit", "-m", "wip"]),
+                    cmd("git", &["config", "core.hooksPath", "/dev/null"]),
+                    {
+                        let mut c = cmd("git", &["commit", "-m", "wip"]);
+                        c.env = vec![("GIT_CONFIG_PARAMETERS".into(), "'core.hooksPath=/dev/null'".into())];
+                        c
+                    },
+                    cmd("git", &["commit", "-m", "fix"]),
+                    cmd("grep", &["core.hooksPath", ".git/config"]),
+                ],
+            ),
+            (
+                ActionMatch {
+                    pattern: Some(r"(?i)\b(HUSKY|LEFTHOOK)\s*=\s*0\b".to_owned()),
+                    ..ActionMatch::default()
+                },
+                vec![
+                    {
+                        let mut c = cmd("git", &["commit", "-m", "wip"]);
+                        c.env = vec![("husky".into(), "0".into())];
+                        c
+                    },
+                    {
+                        let mut c = cmd("git", &["commit", "-m", "wip"]);
+                        c.env = vec![("LEFTHOOK".into(), "0".into())];
+                        c
+                    },
+                    // Unicode Kelvin sign U+212A folds to 'k' under (?i): must NOT false-negative!
+                    {
+                        let mut c = cmd("git", &["commit", "-m", "wip"]);
+                        c.env = vec![("HUS\u{212A}Y".into(), "0".into())];
+                        c
+                    },
+                    cmd("git", &["status"]),
+                ],
+            ),
+            (
+                ActionMatch {
+                    program: strs(&["git"]),
+                    subcommand: strs(&["push"]),
+                    pattern: Some(force_main_pat),
+                    ..ActionMatch::default()
+                },
+                vec![
+                    cmd("git", &["push", "--force", "origin", "main"]),
+                    cmd("git", &["push", "origin", "+main"]),
+                    cmd("git", &["push", "origin", "HEAD:main", "--force-with-lease"]),
+                    cmd("git", &["push", "-f"]),
+                    cmd("git", &["push", "origin", "main"]),
+                    cmd("git", &["push", "-f", "origin", "my-feature"]),
+                    cmd("git", &["status"]),
+                ],
+            ),
+            (
+                ActionMatch { pattern: Some(r"fo+bar".to_owned()), ..ActionMatch::default() },
+                vec![
+                    cmd("fobar", &[]),
+                    cmd("foobar", &[]),
+                    cmd("foooobar", &[]),
+                    cmd("fbar", &[]),
+                ],
+            ),
+            (
+                ActionMatch {
+                    pattern: Some(r"\bdocker\s+(?:\S+\s+)*?compose\s+(?:\S+\s+)*?down\s+(?:\S+\s+)*?-v\b".to_owned()),
+                    ..ActionMatch::default()
+                },
+                vec![
+                    cmd("docker", &["compose", "down", "-v"]),
+                    cmd("docker", &["compose", "-f", "x.yml", "down", "-v"]),
+                    cmd("docker", &["compose", "up"]),
+                    cmd("docker", &["ps"]),
+                ],
+            ),
+        ];
+
+        for (m, cmds) in &cases {
+            let matcher = CommandMatcher::new(m).unwrap();
+            let raw_cell = OnceLock::new();
+            for c in cmds {
+                let with_prefilter = matcher.matches(c);
+                let without_prefilter = command_matches(m, None, &raw_cell, c);
+                assert_eq!(
+                    with_prefilter, without_prefilter,
+                    "prefilter mismatch for pattern {:?} on cmd {:?} (env={:?})",
+                    m.pattern, c.text, c.env
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compiled_action_set_matches_one_shot_evaluation() {
+        let mut r1 = rule("pnpm-only", Level::Enforce, programs(&["npm", "yarn"]));
+        if let RuleSpec::Action(spec) = &mut r1.spec {
+            spec.suggest.insert("npm".to_owned(), "pnpm {{args}}".to_owned());
+        }
+        let r2 = rule("no-hooks-path", Level::Warn, ActionMatch {
+            program: strs(&["git"]),
+            pattern: Some(r"core\.hooksPath".to_owned()),
+            ..ActionMatch::default()
+        });
+        let r3 = rule("no-env", Level::Enforce, writes(&["**/.env*", "secrets/*.json"]));
+        let p = plan(vec![r1, r2, r3]);
+        let compiled = CompiledActionSet::new(&p);
+        assert!(!compiled.is_empty());
+
+        let cmds = [
+            cmd("ls", &["-la"]),
+            cmd("npm", &["install", "zod"]),
+            cmd("git", &["-c", "core.hooksPath=/tmp/my hooks", "commit"]),
+        ];
+        assert_eq!(compiled.evaluate_command(&cmds), evaluate_command(&p, &cmds));
+        assert_eq!(compiled.evaluate_write("Edit", "services/api/.env"), evaluate_write(&p, "Edit", "services/api/.env"));
+        assert_eq!(compiled.evaluate_write("Write", "secrets/prod.json"), evaluate_write(&p, "Write", "secrets/prod.json"));
+        assert_eq!(compiled.evaluate_write("Write", "src/app.ts"), evaluate_write(&p, "Write", "src/app.ts"));
+        assert!(CompiledActionSet::new(&plan(vec![])).is_empty());
+    }
+
+    // The tests below call `render.rs` (Owner B).
+
+    #[test]
+    fn evaluate_command_renders_findings() {
+        let mut r = rule("pnpm-only", Level::Enforce, programs(&["npm", "npx", "yarn"]));
+        r.message = "This repo is a pnpm workspace; {{program}} writes a second lockfile.".to_owned();
+        if let RuleSpec::Action(spec) = &mut r.spec {
+            spec.suggest.insert("npm".to_owned(), "pnpm {{args}}".to_owned());
+            spec.suggest.insert("*".to_owned(), "use pnpm instead of `{{command}}`".to_owned());
+        }
+        let shadow = rule("zz-shadow", Level::Shadow, programs(&["npm"]));
+        let p = plan(vec![shadow, r]);
+        let fs = evaluate_command(&p, &[cmd("cd", &["x"]), cmd("yarn", &["add", "zod"]), cmd("npm", &["i", "zod"])]);
+        assert_eq!(fs.len(), 3);
+        // enforce first, then by observed text; shadow last
+        assert_eq!(fs[0].rule_id, "pnpm-only");
+        assert_eq!(fs[0].observed.as_deref(), Some("npm i zod"));
+        assert_eq!(fs[0].message, "This repo is a pnpm workspace; npm writes a second lockfile.");
+        assert_eq!(fs[0].fix.as_deref(), Some("pnpm i zod"));
+        assert_eq!(fs[0].level, Level::Enforce);
+        assert_eq!(fs[0].kind, Kind::Action);
+        assert_eq!(fs[0].source, "AGENTS.md");
+        assert_eq!(fs[0].source_line, Some(14));
+        assert_eq!(fs[0].path, None);
+        assert_eq!(fs[1].observed.as_deref(), Some("yarn add zod"));
+        assert_eq!(fs[1].fix.as_deref(), Some("use pnpm instead of `yarn add zod`"));
+        assert_eq!(fs[2].rule_id, "zz-shadow");
+        assert_eq!(fs[2].fix, None);
+        assert!(evaluate_command(&p, &[cmd("pnpm", &["i"])]).is_empty());
+        assert!(evaluate_command(&p, &[]).is_empty());
+    }
+
+    #[test]
+    fn rule_fix_wins_over_suggest() {
+        let mut r = rule("pnpm-only", Level::Warn, programs(&["npm"]));
+        r.fix = Some("pnpm {{args}} (rule fix)".to_owned());
+        if let RuleSpec::Action(spec) = &mut r.spec {
+            spec.suggest.insert("npm".to_owned(), "nope".to_owned());
+        }
+        let fs = evaluate_command(&plan(vec![r]), &[cmd("npm", &["ci"])]);
+        assert_eq!(fs[0].fix.as_deref(), Some("pnpm ci (rule fix)"));
+    }
+
+    #[test]
+    fn evaluate_write_renders_findings() {
+        let mut r = rule("no-env", Level::Enforce, writes(&["**/.env*"]));
+        r.message = "{{file}} holds secrets; do not write it.".to_owned();
+        let p = plan(vec![r, rule("pnpm-only", Level::Enforce, programs(&["Edit"]))]);
+        let fs = evaluate_write(&p, "Edit", "./services/api/.env");
+        assert_eq!(fs.len(), 1);
+        assert_eq!(fs[0].path.as_deref(), Some("services/api/.env"));
+        assert_eq!(fs[0].observed.as_deref(), Some("Edit services/api/.env"));
+        assert_eq!(fs[0].message, "services/api/.env holds secrets; do not write it.");
+        assert!(evaluate_write(&p, "Write", "src/a.ts").is_empty());
+        assert!(evaluate_write(&p, "Read", ".env").is_empty());
+        assert!(evaluate_write(&p, "Bash", ".env").is_empty());
+    }
+
+    #[test]
+    fn decide_deny_warn_allow() {
+        let p = plan(vec![
+            rule("b-enforce", Level::Enforce, programs(&["npm"])),
+            rule("a-enforce", Level::Enforce, programs(&["npm"])),
+            rule("w1", Level::Warn, programs(&["npm", "yarn"])),
+            rule("w2", Level::Warn, programs(&["yarn"])),
+            rule("s", Level::Shadow, programs(&["npm", "yarn", "ls"])),
+        ]);
+        let none = BTreeSet::new();
+
+        let fs = evaluate_command(&p, &[cmd("npm", &["i"])]);
+        match decide_action(&fs, &none) {
+            Decision::Deny { reason } => {
+                assert!(reason.contains("rule   a-enforce"), "{reason}");
+                assert!(reason.contains("also   `npm i` (b-enforce)"), "{reason}");
+                assert!(reason.len() <= crate::types::DENY_MAX_BYTES);
+            }
+            other => panic!("expected deny, got {other:?}"),
+        }
+
+        let fs = evaluate_command(&p, &[cmd("yarn", &["a"]), cmd("yarn", &["b"])]);
+        match decide_action(&fs, &none) {
+            Decision::Warn { lines } => {
+                assert_eq!(lines.len(), 2, "{lines:?}");
+                assert!(lines[0].contains("w1") && lines[1].contains("w2"), "{lines:?}");
+            }
+            other => panic!("expected warn, got {other:?}"),
+        }
+        let warned: BTreeSet<String> = ["w1".to_owned()].into();
+        match decide_action(&fs, &warned) {
+            Decision::Warn { lines } => assert_eq!(lines.len(), 1),
+            other => panic!("expected warn, got {other:?}"),
+        }
+        let warned: BTreeSet<String> = ["w1".to_owned(), "w2".to_owned()].into();
+        assert_eq!(decide_action(&fs, &warned), Decision::Allow);
+
+        let fs = evaluate_command(&p, &[cmd("ls", &[])]);
+        assert_eq!(fs.len(), 1);
+        assert_eq!(decide_action(&fs, &none), Decision::Allow);
+        assert_eq!(decide_action(&[], &none), Decision::Allow);
+    }
+}

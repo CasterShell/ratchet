@@ -1,0 +1,1119 @@
+//! Finding and reading the guidance files that may hold rule blocks.
+//! OWNER FORMAT. Impure (reads the working tree or a git revision).
+//!
+//! Single source of truth (`classify_guidance`, `discover`, `discover_at`,
+//! `is_guidance_path`) covering all 9 supported coding-agent harnesses:
+//! - Root & nested `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENT.md`,
+//!   `AGENTS.override.md`, `GEMINI.md`, `.claude/CLAUDE.md`, `.gemini/GEMINI.md`
+//! - Rules directories (recursive): `.claude/rules/**/*.md`,
+//!   `.agents/rules/**/*.md`, `.cursor/rules/**/*.{md,mdc}`,
+//!   `.windsurf/rules/**/*.md`, `.clinerules/**/*.md`, `.amp/rules/**/*.md`,
+//!   `.github/instructions/**/*.instructions.md`
+//! - Single root rule files: `.cursorrules`, `.windsurfrules`, `.clinerules`,
+//!   `.github/copilot-instructions.md`
+//! - Skills: `skills/**/SKILL.md` and `.<harness>/skills/**/SKILL.md`
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use anyhow::Result;
+use ratchet_core::skill::{
+    BlockRule, Diagnostic, Scenario, SkillFile, MAX_SKILL_BYTES, MAX_SKILL_DEPTH, SKILL_FILE_NAME,
+};
+use ratchet_syntax::skill;
+
+use crate::git;
+use crate::plan::{self, InputStamp};
+
+/// Classification metadata for a guidance file path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuidanceMeta {
+    /// True when the harness loads this file unconditionally into context on
+    /// every session (as opposed to on-demand skills or glob-scoped rules).
+    pub always_loaded: bool,
+    /// True when the file describes the current repository (used by lint to
+    /// decide whether references/scripts check against repo facts).
+    pub describes_repo: bool,
+}
+
+/// Filenames recognized as guidance at the repo root and in allowed nested
+/// subdirectories.
+const NESTED_GUIDANCE_FILES: [&str; 6] = [
+    "AGENTS.md",
+    "AGENT.md",
+    "AGENTS.override.md",
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    "GEMINI.md",
+];
+
+/// Single-file guidance locations watched at repo root (in addition to
+/// `NESTED_GUIDANCE_FILES` and `.clinerules`, which may be a file OR dir).
+const EXTRA_ROOT_FILES: [&str; 5] = [
+    ".claude/CLAUDE.md",
+    ".cursorrules",
+    ".gemini/GEMINI.md",
+    ".github/copilot-instructions.md",
+    ".windsurfrules",
+];
+
+/// Top-level skill directories watched at repo root.
+const ALL_SKILL_DIRS: [&str; 10] = [
+    ".agents/skills",
+    ".amp/skills",
+    ".claude/skills",
+    ".codex/skills",
+    ".cursor/skills",
+    ".gemini/skills",
+    ".github/skills",
+    ".opencode/skills",
+    ".windsurf/skills",
+    "skills",
+];
+
+/// Top-level rules directories watched at repo root and their accepted file
+/// suffixes (walked recursively up to `MAX_SKILL_DEPTH`).
+const RULES_DIRS: [(&str, &[&str]); 7] = [
+    (".agents/rules", &[".md"]),
+    (".amp/rules", &[".md"]),
+    (".claude/rules", &[".md"]),
+    (".cursor/rules", &[".md", ".mdc"]),
+    (".github/instructions", &[".instructions.md"]),
+    (".windsurf/rules", &[".md"]),
+    (".clinerules", &[".md"]),
+];
+
+/// Maximum subdirectory depth for nested guidance files.
+const MAX_NESTED_DEPTH: usize = 6;
+/// Upper bound on directory entries visited during the nested repo walk.
+const MAX_WALK_ENTRIES: usize = 50_000;
+
+/// Directories never descended into when searching for nested guidance files.
+const SKIP_DIRS: [&str; 17] = [
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "out",
+    "vendor",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".next",
+    ".ratchet",
+    "fixtures",
+    "__fixtures__",
+    "testdata",
+];
+
+/// What discovery looked at. The plan cache records exactly this, so a
+/// hook can tell with a few `stat` calls whether a rescan is needed.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Discovery {
+    /// Repo-relative paths of the guidance files found, sorted, `/` separators.
+    pub files: Vec<String>,
+    /// Every watched guidance directory that was listed, repo-relative, sorted.
+    pub dirs: Vec<String>,
+    /// Watched top-level files/directories that do not exist (their appearing
+    /// must invalidate the plan cache).
+    pub absent: Vec<String>,
+    /// Files left out, with the reason (too large).
+    pub skipped: Vec<(String, String)>,
+}
+
+fn too_large(size: u64) -> String {
+    format!("{size} bytes; files over {MAX_SKILL_BYTES} bytes are not scanned")
+}
+
+fn nested_dir_allowed(dir_parts: &[&str]) -> bool {
+    dir_parts.len() <= MAX_NESTED_DEPTH
+        && dir_parts
+            .iter()
+            .all(|p| !p.is_empty() && !p.starts_with('.') && !SKIP_DIRS.contains(p))
+}
+
+fn sub_depth_ok(sub_parts: &[&str]) -> bool {
+    sub_parts.len() <= MAX_SKILL_DEPTH
+        && sub_parts
+            .iter()
+            .all(|p| !p.is_empty() && !SKIP_DIRS.contains(p))
+}
+
+fn has_suffix(name: &str, suffixes: &[&str]) -> bool {
+    suffixes.iter().any(|s| name.ends_with(s))
+}
+
+/// Classifies a repo-relative path (`/` separators) across all 9 harnesses.
+/// Returns `None` if the path is not a recognized guidance file.
+pub fn classify_guidance(rel: &str) -> Option<GuidanceMeta> {
+    let rel = rel.trim_start_matches("./");
+    if rel.is_empty() || rel.ends_with('/') {
+        return None;
+    }
+
+    // Single-file root guidance locations.
+    if NESTED_GUIDANCE_FILES.contains(&rel)
+        || EXTRA_ROOT_FILES.contains(&rel)
+        || rel == ".clinerules"
+    {
+        return Some(GuidanceMeta { always_loaded: true, describes_repo: true });
+    }
+
+    let parts: Vec<&str> = rel.split('/').collect();
+    let (&file, dir_parts) = parts.split_last()?;
+
+    // Skills: `skills/**/SKILL.md` (portable skills -> describes_repo: false).
+    if file == SKILL_FILE_NAME && dir_parts.first() == Some(&"skills") {
+        if sub_depth_ok(&dir_parts[1..]) {
+            return Some(GuidanceMeta { always_loaded: false, describes_repo: false });
+        }
+        return None;
+    }
+
+    // Harness skills: `.<harness>/skills/**/SKILL.md` at repo root
+    // (or `<allowed-nested>/.<harness>/skills/**/SKILL.md` for `.claude`/`.agents`).
+    if file == SKILL_FILE_NAME && dir_parts.len() >= 2 {
+        let first = dir_parts[0];
+        if first.starts_with('.')
+            && !SKIP_DIRS.contains(&first)
+            && dir_parts[1] == "skills"
+            && sub_depth_ok(&dir_parts[2..])
+        {
+            return Some(GuidanceMeta { always_loaded: false, describes_repo: true });
+        }
+        // Nested `<prefix>/.claude/skills/**/SKILL.md` or `<prefix>/.agents/skills/**/SKILL.md`.
+        if let Some(pos) = dir_parts.windows(2).position(|w| matches!(w, [".claude", "skills"] | [".agents", "skills"])) {
+            if pos > 0 && nested_dir_allowed(&dir_parts[..pos]) && sub_depth_ok(&dir_parts[pos + 2..]) {
+                return Some(GuidanceMeta { always_loaded: false, describes_repo: true });
+            }
+        }
+    }
+
+    // `.clinerules/**/*.md` (directory form).
+    if dir_parts.first() == Some(&".clinerules")
+        && file.ends_with(".md")
+        && sub_depth_ok(&dir_parts[1..])
+    {
+        return Some(GuidanceMeta { always_loaded: true, describes_repo: true });
+    }
+
+    // `.cursor/rules/**/*.{md,mdc}` (glob/agent-scoped -> always_loaded: false).
+    if dir_parts.len() >= 2
+        && dir_parts[0] == ".cursor"
+        && dir_parts[1] == "rules"
+        && has_suffix(file, &[".md", ".mdc"])
+        && sub_depth_ok(&dir_parts[2..])
+    {
+        return Some(GuidanceMeta { always_loaded: false, describes_repo: true });
+    }
+
+    // `.windsurf/rules/**/*.md` (scoped -> always_loaded: false).
+    if dir_parts.len() >= 2
+        && dir_parts[0] == ".windsurf"
+        && dir_parts[1] == "rules"
+        && file.ends_with(".md")
+        && sub_depth_ok(&dir_parts[2..])
+    {
+        return Some(GuidanceMeta { always_loaded: false, describes_repo: true });
+    }
+
+    // `.github/instructions/**/*.instructions.md` (glob-scoped -> always_loaded: false).
+    if dir_parts.len() >= 2
+        && dir_parts[0] == ".github"
+        && dir_parts[1] == "instructions"
+        && file.ends_with(".instructions.md")
+        && sub_depth_ok(&dir_parts[2..])
+    {
+        return Some(GuidanceMeta { always_loaded: false, describes_repo: true });
+    }
+
+    // `.amp/rules/**/*.md`.
+    if dir_parts.len() >= 2
+        && dir_parts[0] == ".amp"
+        && dir_parts[1] == "rules"
+        && file.ends_with(".md")
+        && sub_depth_ok(&dir_parts[2..])
+    {
+        return Some(GuidanceMeta { always_loaded: true, describes_repo: true });
+    }
+
+    // `.claude/rules/**/*.md` and `.agents/rules/**/*.md` at root or under an allowed nested directory.
+    if file.ends_with(".md") && dir_parts.len() >= 2 {
+        if let Some(pos) = dir_parts
+            .windows(2)
+            .position(|w| matches!(w, [".claude", "rules"] | [".agents", "rules"]))
+        {
+            let prefix = &dir_parts[..pos];
+            let sub = &dir_parts[pos + 2..];
+            if nested_dir_allowed(prefix) && sub_depth_ok(sub) {
+                return Some(GuidanceMeta { always_loaded: true, describes_repo: true });
+            }
+        }
+    }
+
+    // Nested `<dir>/.claude/CLAUDE.md` and `<dir>/.gemini/GEMINI.md`.
+    if !dir_parts.is_empty() {
+        let last_dir = *dir_parts.last().unwrap();
+        let prefix = &dir_parts[..dir_parts.len() - 1];
+        if ((last_dir == ".claude" && file == "CLAUDE.md")
+            || (last_dir == ".gemini" && file == "GEMINI.md"))
+            && nested_dir_allowed(prefix)
+        {
+            return Some(GuidanceMeta { always_loaded: true, describes_repo: true });
+        }
+    }
+
+    // Nested `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENT.md`, `AGENTS.override.md`, `GEMINI.md`.
+    if !dir_parts.is_empty() && NESTED_GUIDANCE_FILES.contains(&file) && nested_dir_allowed(dir_parts) {
+        return Some(GuidanceMeta { always_loaded: true, describes_repo: true });
+    }
+
+    None
+}
+
+fn record_stamp(stamps: &mut Option<&mut BTreeMap<String, InputStamp>>, rel: &str, stamp: InputStamp) {
+    if let Some(map) = stamps.as_deref_mut() {
+        map.insert(rel.to_owned(), stamp);
+    }
+}
+
+/// Core top-level locations always recorded in `Discovery::absent` when missing
+/// so hook cache validation stays fast (minimal `stat` calls on every hook).
+const CORE_ABSENT_WATCHED: [&str; 12] = [
+    ".agents/rules",
+    ".agents/skills",
+    ".claude/rules",
+    ".claude/skills",
+    ".cursor/rules",
+    ".cursorrules",
+    ".github/copilot-instructions.md",
+    ".github/instructions",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+    "skills",
+];
+
+fn record_absent(
+    root: &Path,
+    rel: &str,
+    out: &mut Discovery,
+    stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
+) {
+    if !CORE_ABSENT_WATCHED.contains(&rel) {
+        return;
+    }
+    out.absent.push(rel.to_owned());
+    if let Some(map) = stamps.as_deref_mut() {
+        map.insert(rel.to_owned(), plan::stamp(root, rel));
+    }
+}
+
+/// Lists `dir` (repo-relative `rel`) and the directories below it for `SKILL.md`.
+/// The caller has already recorded `rel`'s `InputStamp` before calling this.
+fn walk_skills(
+    root: &Path,
+    rel: &str,
+    depth: usize,
+    out: &mut Discovery,
+    stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
+) {
+    let Ok(entries) = std::fs::read_dir(root.join(rel)) else { return };
+    out.dirs.push(rel.to_owned());
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_symlink() {
+            continue;
+        }
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else { continue };
+        if kind.is_dir() {
+            if SKIP_DIRS.contains(&name) {
+                continue;
+            }
+            if depth < MAX_SKILL_DEPTH {
+                let path = format!("{rel}/{name}");
+                if let Some(map) = stamps.as_deref_mut() {
+                    if let Ok(meta) = entry.metadata() {
+                        map.insert(path.clone(), plan::stamp_from_meta(&meta));
+                    }
+                }
+                walk_skills(root, &path, depth + 1, out, stamps);
+            }
+        } else if kind.is_file() && name == SKILL_FILE_NAME {
+            record_file(&entry, format!("{rel}/{name}"), out, stamps);
+        }
+    }
+}
+
+/// Recursively lists files matching `suffixes` inside a rules directory (up to
+/// `MAX_SKILL_DEPTH`, no symlink following).
+fn walk_rules_dir(
+    root: &Path,
+    rel: &str,
+    suffixes: &[&str],
+    depth: usize,
+    record_dir: bool,
+    out: &mut Discovery,
+    stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
+) {
+    let Ok(entries) = std::fs::read_dir(root.join(rel)) else { return };
+    if record_dir {
+        out.dirs.push(rel.to_owned());
+    }
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_symlink() {
+            continue;
+        }
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else { continue };
+        if kind.is_file() {
+            if has_suffix(name, suffixes) {
+                record_file(&entry, format!("{rel}/{name}"), out, stamps);
+            }
+        } else if kind.is_dir() && depth < MAX_SKILL_DEPTH && !SKIP_DIRS.contains(&name) {
+            let sub = format!("{rel}/{name}");
+            if record_dir {
+                if let Some(map) = stamps.as_deref_mut() {
+                    if let Ok(meta) = entry.metadata() {
+                        map.insert(sub.clone(), plan::stamp_from_meta(&meta));
+                    }
+                }
+            }
+            walk_rules_dir(root, &sub, suffixes, depth + 1, record_dir, out, stamps);
+        }
+    }
+}
+
+fn record_file(
+    entry: &std::fs::DirEntry,
+    path: String,
+    out: &mut Discovery,
+    stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
+) {
+    if let Ok(meta) = entry.metadata() {
+        if let Some(map) = stamps.as_deref_mut() {
+            map.insert(path.clone(), plan::stamp_from_meta(&meta));
+        }
+        if meta.len() > MAX_SKILL_BYTES {
+            out.skipped.push((path, too_large(meta.len())));
+        } else {
+            out.files.push(path);
+        }
+    }
+}
+
+fn record_direct_file(
+    root: &Path,
+    rel: &str,
+    out: &mut Discovery,
+    stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
+) {
+    if let Ok(meta) = std::fs::symlink_metadata(root.join(rel)) {
+        if meta.is_file() {
+            record_stamp(stamps, rel, plan::stamp_from_meta(&meta));
+            if meta.len() > MAX_SKILL_BYTES {
+                out.skipped.push((rel.to_owned(), too_large(meta.len())));
+            } else {
+                out.files.push(rel.to_owned());
+            }
+        }
+    }
+}
+
+/// Scans a single directory during the nested walk, recording any matching
+/// nested guidance files and `.claude/`/`.agents/`/`.gemini/` rules or files,
+/// and returning child subdirectory names to descend into (sorted).
+fn scan_nested_dir(
+    root: &Path,
+    rel: &str,
+    depth: usize,
+    budget: &mut usize,
+    out: &mut Discovery,
+    stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
+) -> Vec<String> {
+    if depth > MAX_NESTED_DEPTH || *budget == 0 {
+        return Vec::new();
+    }
+    let dir = if rel.is_empty() { root.to_path_buf() } else { root.join(rel) };
+    let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
+    let mut subdirs: Vec<String> = Vec::new();
+    let mut nested_claude = false;
+    let mut nested_agents = false;
+    let mut nested_gemini = false;
+    let mut extra_dot_skill_dirs: Vec<String> = Vec::new();
+
+    for entry in rd.flatten() {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_symlink() {
+            continue;
+        }
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else { continue };
+        if kind.is_file() {
+            if depth > 0 && NESTED_GUIDANCE_FILES.contains(&name) {
+                record_file(&entry, format!("{rel}/{name}"), out, stamps);
+            }
+        } else if kind.is_dir() {
+            if SKIP_DIRS.contains(&name) {
+                continue;
+            }
+            if rel.is_empty() && name.starts_with('.') {
+                let candidate = format!("{name}/skills");
+                if !ALL_SKILL_DIRS.contains(&candidate.as_str()) {
+                    extra_dot_skill_dirs.push(candidate);
+                }
+                continue;
+            }
+            if !rel.is_empty() && name == ".claude" {
+                nested_claude = true;
+                continue;
+            }
+            if !rel.is_empty() && name == ".agents" {
+                nested_agents = true;
+                continue;
+            }
+            if !rel.is_empty() && name == ".gemini" {
+                nested_gemini = true;
+                continue;
+            }
+            if name.starts_with('.') {
+                continue;
+            }
+            if depth < MAX_NESTED_DEPTH {
+                subdirs.push(name.to_owned());
+            }
+        }
+    }
+
+    for skill_rel in extra_dot_skill_dirs {
+        if let Ok(meta) = std::fs::symlink_metadata(root.join(&skill_rel)) {
+            if meta.is_dir() {
+                record_stamp(stamps, &skill_rel, plan::stamp_from_meta(&meta));
+                walk_skills(root, &skill_rel, 0, out, stamps);
+            }
+        }
+    }
+
+    if nested_claude {
+        record_direct_file(root, &format!("{rel}/.claude/CLAUDE.md"), out, stamps);
+        let rules_rel = format!("{rel}/.claude/rules");
+        if std::fs::symlink_metadata(root.join(&rules_rel)).is_ok_and(|m| m.is_dir()) {
+            walk_rules_dir(root, &rules_rel, &[".md"], 0, false, out, stamps);
+        }
+        let skills_rel = format!("{rel}/.claude/skills");
+        if std::fs::symlink_metadata(root.join(&skills_rel)).is_ok_and(|m| m.is_dir()) {
+            walk_skills(root, &skills_rel, 0, out, stamps);
+        }
+    }
+    if nested_agents {
+        let rules_rel = format!("{rel}/.agents/rules");
+        if std::fs::symlink_metadata(root.join(&rules_rel)).is_ok_and(|m| m.is_dir()) {
+            walk_rules_dir(root, &rules_rel, &[".md"], 0, false, out, stamps);
+        }
+        let skills_rel = format!("{rel}/.agents/skills");
+        if std::fs::symlink_metadata(root.join(&skills_rel)).is_ok_and(|m| m.is_dir()) {
+            walk_skills(root, &skills_rel, 0, out, stamps);
+        }
+    }
+    if nested_gemini {
+        record_direct_file(root, &format!("{rel}/.gemini/GEMINI.md"), out, stamps);
+    }
+
+    subdirs.sort_unstable();
+    subdirs
+}
+
+fn claim_budget(shared: &AtomicUsize, local: &mut usize) -> bool {
+    if *local > 0 {
+        return true;
+    }
+    const CHUNK: usize = 256;
+    let mut cur = shared.load(Ordering::Relaxed);
+    loop {
+        if cur == 0 {
+            return false;
+        }
+        let take = cur.min(CHUNK);
+        match shared.compare_exchange_weak(cur, cur - take, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => {
+                *local = take;
+                return true;
+            }
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn walk_nested_seq(
+    root: &Path,
+    rel: &str,
+    depth: usize,
+    budget: &mut usize,
+    out: &mut Discovery,
+    stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
+) {
+    let subdirs = scan_nested_dir(root, rel, depth, budget, out, stamps);
+    for name in subdirs {
+        if *budget == 0 {
+            break;
+        }
+        let path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+        walk_nested_seq(root, &path, depth + 1, budget, out, stamps);
+    }
+}
+
+fn walk_nested_worker_subtree(
+    root: &Path,
+    rel: &str,
+    depth: usize,
+    shared_budget: &AtomicUsize,
+    local_budget: &mut usize,
+    out: &mut Discovery,
+    stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
+) {
+    if depth > MAX_NESTED_DEPTH || !claim_budget(shared_budget, local_budget) {
+        return;
+    }
+    let subdirs = scan_nested_dir(root, rel, depth, local_budget, out, stamps);
+    for name in subdirs {
+        if !claim_budget(shared_budget, local_budget) {
+            break;
+        }
+        let path = format!("{rel}/{name}");
+        walk_nested_worker_subtree(root, &path, depth + 1, shared_budget, local_budget, out, stamps);
+    }
+}
+
+fn walk_nested_root(
+    root: &Path,
+    out: &mut Discovery,
+    stamps: &mut Option<&mut BTreeMap<String, InputStamp>>,
+) {
+    let mut budget = MAX_WALK_ENTRIES;
+    let top_dirs = scan_nested_dir(root, "", 0, &mut budget, out, stamps);
+    if top_dirs.is_empty() || budget == 0 {
+        return;
+    }
+
+    let mut work_items: Vec<String> = Vec::new();
+    for top in top_dirs {
+        if budget == 0 {
+            break;
+        }
+        let children = scan_nested_dir(root, &top, 1, &mut budget, out, stamps);
+        for child in children {
+            work_items.push(format!("{top}/{child}"));
+        }
+    }
+    if work_items.is_empty() || budget == 0 {
+        return;
+    }
+
+    let max_workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
+    if max_workers <= 1 || work_items.len() < 8 {
+        for rel in work_items {
+            if budget == 0 {
+                break;
+            }
+            walk_nested_seq(root, &rel, 2, &mut budget, out, stamps);
+        }
+        return;
+    }
+
+    let worker_count = max_workers.min(work_items.len());
+    let collect_stamps = stamps.is_some();
+    let shared_budget = AtomicUsize::new(budget);
+    let next_idx = AtomicUsize::new(0);
+
+    let results: Vec<(Discovery, Option<BTreeMap<String, InputStamp>>)> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let work = &work_items;
+            let shared_budget = &shared_budget;
+            let next_idx = &next_idx;
+            handles.push(s.spawn(move || {
+                let mut local_out = Discovery::default();
+                let mut local_stamps = collect_stamps.then(BTreeMap::new);
+                let mut local_budget = 0usize;
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(rel) = work.get(idx) else { break };
+                    if !claim_budget(shared_budget, &mut local_budget) {
+                        break;
+                    }
+                    let mut stamp_opt = local_stamps.as_mut();
+                    walk_nested_worker_subtree(
+                        root,
+                        rel,
+                        2,
+                        shared_budget,
+                        &mut local_budget,
+                        &mut local_out,
+                        &mut stamp_opt,
+                    );
+                }
+                (local_out, local_stamps)
+            }));
+        }
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+
+    for (local_out, local_stamps) in results {
+        out.files.extend(local_out.files);
+        out.skipped.extend(local_out.skipped);
+        if let (Some(dst), Some(src)) = (stamps.as_deref_mut(), local_stamps) {
+            dst.extend(src);
+        }
+    }
+}
+
+fn discover_inner(root: &Path, mut stamps: Option<&mut BTreeMap<String, InputStamp>>) -> Result<Discovery> {
+    let mut out = Discovery::default();
+    for name in NESTED_GUIDANCE_FILES.iter().copied().chain(EXTRA_ROOT_FILES.iter().copied()) {
+        match std::fs::symlink_metadata(root.join(name)) {
+            Ok(meta) if meta.is_file() => {
+                record_stamp(&mut stamps, name, plan::stamp_from_meta(&meta));
+                if meta.len() > MAX_SKILL_BYTES {
+                    out.skipped.push((name.to_owned(), too_large(meta.len())));
+                } else {
+                    out.files.push(name.to_owned());
+                }
+            }
+            _ => record_absent(root, name, &mut out, &mut stamps),
+        }
+    }
+    for dir in ALL_SKILL_DIRS {
+        match std::fs::symlink_metadata(root.join(dir)) {
+            Ok(meta) if meta.is_dir() => {
+                record_stamp(&mut stamps, dir, plan::stamp_from_meta(&meta));
+                walk_skills(root, dir, 0, &mut out, &mut stamps);
+            }
+            _ => record_absent(root, dir, &mut out, &mut stamps),
+        }
+    }
+    for (dir, suffixes) in RULES_DIRS {
+        match std::fs::symlink_metadata(root.join(dir)) {
+            Ok(meta) if meta.is_dir() => {
+                record_stamp(&mut stamps, dir, plan::stamp_from_meta(&meta));
+                walk_rules_dir(root, dir, suffixes, 0, true, &mut out, &mut stamps);
+            }
+            Ok(meta) if dir == ".clinerules" && meta.is_file() => {
+                record_stamp(&mut stamps, dir, plan::stamp_from_meta(&meta));
+                if meta.len() > MAX_SKILL_BYTES {
+                    out.skipped.push((dir.to_owned(), too_large(meta.len())));
+                } else {
+                    out.files.push(dir.to_owned());
+                }
+            }
+            _ => record_absent(root, dir, &mut out, &mut stamps),
+        }
+    }
+    walk_nested_root(root, &mut out, &mut stamps);
+
+    out.files.sort();
+    out.files.dedup();
+    out.dirs.sort();
+    out.dirs.dedup();
+    out.absent.sort();
+    out.absent.dedup();
+    out.skipped.sort();
+    out.skipped.dedup();
+    Ok(out)
+}
+
+/// Lists the guidance files of the working tree at `root`. Missing
+/// directories are not an error.
+pub fn discover(root: &Path) -> Result<Discovery> {
+    discover_inner(root, None)
+}
+
+/// Single-pass race-safe discovery that also records `InputStamp`s for every
+/// discovered file, watched directory, absent entry, and skipped file.
+pub(crate) fn discover_with_stamps(root: &Path) -> Result<(Discovery, BTreeMap<String, InputStamp>)> {
+    let mut stamps = BTreeMap::new();
+    let found = discover_inner(root, Some(&mut stamps))?;
+    Ok((found, stamps))
+}
+
+/// True when `path` (repo-relative) is one of the scanned guidance locations.
+pub fn is_guidance_path(path: &str) -> bool {
+    classify_guidance(path).is_some()
+}
+
+/// Lists the guidance files as of commit `rev` (`git ls-tree`, filtered
+/// with `classify_guidance`). Used by `ratchet check --ci`.
+pub fn discover_at(root: &Path, rev: &str, deadline: Instant) -> Result<Vec<String>> {
+    let files = git::list_tree(root, rev, &[], deadline)?;
+    Ok(files
+        .into_iter()
+        .filter(|f| !f.symlink && f.size <= MAX_SKILL_BYTES && classify_guidance(&f.path).is_some())
+        .map(|f| f.path)
+        .collect())
+}
+
+/// The block rules and scenarios of a set of guidance files.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SkillSet {
+    /// One entry per file read, in `Discovery::files` order.
+    pub files: Vec<SkillFile>,
+    /// Compiled rule blocks in (file, line) order.
+    pub rules: Vec<BlockRule>,
+    /// Scenarios in (file, line) order, names not yet made unique.
+    pub scenarios: Vec<Scenario>,
+    /// E001 diagnostics of blocks that did not compile.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Reads and compiles `files` (repo-relative) through `read`.
+pub fn load_skill_set(files: &[String], read: &dyn Fn(&str) -> Option<String>) -> SkillSet {
+    let mut set = SkillSet::default();
+    for path in files {
+        let Some(text) = read(path) else { continue };
+        let file = skill::parse_skill_file(path, &text);
+        if !file.blocks.is_empty() {
+            let compiled = skill::compile_file(&file);
+            set.rules.extend(compiled.rules);
+            set.scenarios.extend(compiled.scenarios);
+            set.diagnostics.extend(compiled.diagnostics);
+        }
+        set.files.push(file);
+    }
+    set
+}
+
+/// Reads a guidance file of the working tree: a regular file inside the
+/// size limit, valid UTF-8.
+pub(crate) fn read_guidance(root: &Path, rel: &str) -> Option<String> {
+    let path = root.join(rel);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SKILL_BYTES {
+        return None;
+    }
+    String::from_utf8(std::fs::read(path).ok()?).ok()
+}
+
+/// `discover` + `load_skill_set` for the working tree.
+pub fn load_working_tree(root: &Path) -> Result<SkillSet> {
+    let found = discover(root)?;
+    Ok(load_skill_set(&found.files, &|rel| read_guidance(root, rel)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{git as run_git, temp_dir, write};
+    use std::time::Duration;
+
+    const RULE: &str = "# pnpm-only\nNever npm.\n\n```rule\nwhen: run\ndeny: npm\n```\n";
+
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(20)
+    }
+
+    #[test]
+    fn discovers_root_files_nested_rules_and_skills() {
+        let root = temp_dir("skills-discover");
+        write(&root, "CLAUDE.md", RULE);
+        write(&root, "GEMINI.md", "plain\n");
+        write(&root, "docs/AGENTS.md", RULE);
+        write(&root, "packages/api/CLAUDE.md", RULE);
+        write(&root, ".claude/rules/git.md", RULE);
+        write(&root, ".claude/rules/notes.txt", RULE);
+        write(&root, "node_modules/pkg/CLAUDE.md", RULE);
+        write(&root, "target/debug/AGENTS.md", RULE);
+        write(&root, "dist/CLAUDE.md", RULE);
+        write(&root, "vendor/lib/AGENTS.md", RULE);
+        write(&root, "fixtures/sample/CLAUDE.md", RULE);
+        write(&root, ".claude/skills/release/SKILL.md", RULE);
+        write(&root, ".claude/skills/release/notes.md", RULE);
+        write(&root, ".agents/skills/a/b/SKILL.md", RULE);
+        write(&root, "skills/SKILL.md", RULE);
+        write(&root, "skills/1/2/3/4/5/6/SKILL.md", RULE);
+        write(&root, "skills/1/2/3/4/5/6/7/SKILL.md", RULE);
+        write(&root, "skills/skill.md", RULE);
+        write(&root, "other/skills/x/SKILL.md", RULE);
+        let found = discover(&root).unwrap();
+        assert_eq!(
+            found.files,
+            [
+                ".agents/skills/a/b/SKILL.md",
+                ".claude/rules/git.md",
+                ".claude/skills/release/SKILL.md",
+                "CLAUDE.md",
+                "GEMINI.md",
+                "docs/AGENTS.md",
+                "packages/api/CLAUDE.md",
+                "skills/1/2/3/4/5/6/SKILL.md",
+                "skills/SKILL.md"
+            ]
+        );
+        assert!(found.absent.contains(&"AGENTS.md".to_string()));
+        assert!(found.absent.contains(&".cursorrules".to_string()));
+        assert!(found.dirs.contains(&".claude/rules".to_string()));
+        assert!(found.dirs.contains(&".claude/skills/release".to_string()));
+        assert!(found.dirs.contains(&"skills/1/2/3/4/5/6".to_string()));
+        assert!(!found.dirs.contains(&"skills/1/2/3/4/5/6/7".to_string()), "past the depth limit");
+        assert!(!found.dirs.contains(&"packages/api".to_string()), "arbitrary source dirs stay out of cache dirs");
+        assert!(found.skipped.is_empty());
+
+        let set = load_working_tree(&root).unwrap();
+        assert_eq!(set.files.len(), 9);
+        assert_eq!(set.rules.len(), 8, "GEMINI.md has no block");
+        assert!(set.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn discovers_all_nine_harness_guidance_formats_and_matches_git_tree() {
+        let root = temp_dir("skills-all-harnesses");
+        write(&root, "CLAUDE.local.md", RULE);
+        write(&root, "AGENT.md", RULE);
+        write(&root, "AGENTS.override.md", RULE);
+        write(&root, ".claude/CLAUDE.md", RULE);
+        write(&root, ".gemini/GEMINI.md", RULE);
+        write(&root, ".claude/rules/sub/deep.md", RULE);
+        write(&root, ".agents/rules/style.md", RULE);
+        write(&root, "packages/web/.agents/rules/web.md", RULE);
+        write(&root, ".cursor/rules/ts.md", RULE);
+        write(&root, ".cursor/rules/nested/react.mdc", RULE);
+        write(&root, ".cursor/rules/ignore.txt", RULE);
+        write(&root, ".cursorrules", RULE);
+        write(&root, ".windsurf/rules/sub/wf.md", RULE);
+        write(&root, ".windsurfrules", RULE);
+        write(&root, ".clinerules/sub/cline.md", RULE);
+        write(&root, ".amp/rules/amp.md", RULE);
+        write(&root, ".github/copilot-instructions.md", RULE);
+        write(&root, ".github/instructions/nested/api.instructions.md", RULE);
+        write(&root, ".github/instructions/notes.md", RULE);
+        write(&root, ".gemini/skills/deploy/SKILL.md", RULE);
+        write(&root, ".codex/skills/lint/SKILL.md", RULE);
+        write(&root, ".opencode/skills/test/SKILL.md", RULE);
+        write(&root, ".amp/skills/ship/SKILL.md", RULE);
+
+        let found = discover(&root).unwrap();
+        assert_eq!(
+            found.files,
+            [
+                ".agents/rules/style.md",
+                ".amp/rules/amp.md",
+                ".amp/skills/ship/SKILL.md",
+                ".claude/CLAUDE.md",
+                ".claude/rules/sub/deep.md",
+                ".clinerules/sub/cline.md",
+                ".codex/skills/lint/SKILL.md",
+                ".cursor/rules/nested/react.mdc",
+                ".cursor/rules/ts.md",
+                ".cursorrules",
+                ".gemini/GEMINI.md",
+                ".gemini/skills/deploy/SKILL.md",
+                ".github/copilot-instructions.md",
+                ".github/instructions/nested/api.instructions.md",
+                ".opencode/skills/test/SKILL.md",
+                ".windsurf/rules/sub/wf.md",
+                ".windsurfrules",
+                "AGENT.md",
+                "AGENTS.override.md",
+                "CLAUDE.local.md",
+                "packages/web/.agents/rules/web.md",
+            ]
+        );
+
+        run_git(&root, &["init", "-q"]);
+        run_git(&root, &["add", "-A"]);
+        run_git(&root, &["commit", "-q", "-m", "init"]);
+        assert_eq!(discover_at(&root, "HEAD", deadline()).unwrap(), found.files);
+    }
+
+    #[test]
+    fn clinerules_works_as_single_file_too() {
+        let root = temp_dir("skills-clinerules-file");
+        write(&root, ".clinerules", RULE);
+        let found = discover(&root).unwrap();
+        assert_eq!(found.files, [".clinerules"]);
+        assert_eq!(
+            classify_guidance(".clinerules"),
+            Some(GuidanceMeta { always_loaded: true, describes_repo: true })
+        );
+    }
+
+    #[test]
+    fn classify_guidance_metadata_semantics() {
+        assert_eq!(
+            classify_guidance("CLAUDE.md"),
+            Some(GuidanceMeta { always_loaded: true, describes_repo: true })
+        );
+        assert_eq!(
+            classify_guidance("CLAUDE.local.md"),
+            Some(GuidanceMeta { always_loaded: true, describes_repo: true })
+        );
+        assert_eq!(
+            classify_guidance("AGENTS.override.md"),
+            Some(GuidanceMeta { always_loaded: true, describes_repo: true })
+        );
+        assert_eq!(
+            classify_guidance(".gemini/GEMINI.md"),
+            Some(GuidanceMeta { always_loaded: true, describes_repo: true })
+        );
+        assert_eq!(
+            classify_guidance(".cursor/rules/nested/ts.mdc"),
+            Some(GuidanceMeta { always_loaded: false, describes_repo: true })
+        );
+        assert_eq!(
+            classify_guidance(".github/instructions/api.instructions.md"),
+            Some(GuidanceMeta { always_loaded: false, describes_repo: true })
+        );
+        assert_eq!(
+            classify_guidance(".windsurf/rules/style.md"),
+            Some(GuidanceMeta { always_loaded: false, describes_repo: true })
+        );
+        assert_eq!(
+            classify_guidance("skills/release/SKILL.md"),
+            Some(GuidanceMeta { always_loaded: false, describes_repo: false })
+        );
+        assert_eq!(
+            classify_guidance(".claude/skills/release/SKILL.md"),
+            Some(GuidanceMeta { always_loaded: false, describes_repo: true })
+        );
+        assert_eq!(
+            classify_guidance(".amp/skills/release/SKILL.md"),
+            Some(GuidanceMeta { always_loaded: false, describes_repo: true })
+        );
+        assert_eq!(classify_guidance("node_modules/pkg/CLAUDE.md"), None);
+        assert_eq!(classify_guidance("other/skills/x/SKILL.md"), None);
+    }
+
+    #[test]
+    fn an_empty_repo_has_nothing() {
+        let root = temp_dir("skills-empty");
+        let found = discover(&root).unwrap();
+        assert!(found.files.is_empty() && found.dirs.is_empty());
+        assert_eq!(found.absent, CORE_ABSENT_WATCHED);
+        assert_eq!(load_working_tree(&root).unwrap(), SkillSet::default());
+    }
+
+    #[test]
+    fn large_files_non_utf8_and_symlinks_are_left_out() {
+        let root = temp_dir("skills-odd");
+        write(&root, "CLAUDE.md", &"x".repeat(MAX_SKILL_BYTES as usize + 1));
+        std::fs::write(root.join("AGENTS.md"), [0xff, 0xfe, b'\n']).unwrap();
+        write(&root, "real/SKILL.md", RULE);
+        write(&root, "skills/keep/SKILL.md", RULE);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("real"), root.join("skills/linked")).unwrap();
+            std::os::unix::fs::symlink(root.join("real/SKILL.md"), root.join("GEMINI.md")).unwrap();
+        }
+        let found = discover(&root).unwrap();
+        assert_eq!(found.files, ["AGENTS.md", "skills/keep/SKILL.md"]);
+        assert_eq!(found.skipped.len(), 1);
+        assert_eq!(found.skipped[0].0, "CLAUDE.md");
+        let set = load_working_tree(&root).unwrap();
+        assert_eq!(set.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["skills/keep/SKILL.md"]);
+    }
+
+    #[test]
+    fn discovery_at_a_revision_matches_the_working_tree() {
+        let root = temp_dir("skills-rev");
+        run_git(&root, &["init", "-q"]);
+        write(&root, "CLAUDE.md", RULE);
+        write(&root, "docs/CLAUDE.md", RULE);
+        write(&root, ".claude/rules/style.md", RULE);
+        write(&root, "node_modules/x/CLAUDE.md", RULE);
+        write(&root, ".claude/skills/release/SKILL.md", RULE);
+        write(&root, ".claude/skills/release/notes.md", RULE);
+        write(&root, "skills/1/2/3/4/5/6/SKILL.md", RULE);
+        write(&root, "skills/1/2/3/4/5/6/7/SKILL.md", RULE);
+        write(&root, "skills/name with space/SKILL.md", RULE);
+        run_git(&root, &["add", "-A"]);
+        run_git(&root, &["commit", "-q", "-m", "one"]);
+        let at_head = discover_at(&root, "HEAD", deadline()).unwrap();
+        assert_eq!(at_head, discover(&root).unwrap().files);
+        assert_eq!(at_head.len(), 6);
+        assert!(at_head.contains(&"docs/CLAUDE.md".to_string()));
+        assert!(at_head.contains(&".claude/rules/style.md".to_string()));
+        assert!(at_head.contains(&"skills/name with space/SKILL.md".to_string()));
+
+        std::fs::remove_file(root.join("CLAUDE.md")).unwrap();
+        write(&root, "AGENTS.md", RULE);
+        assert_eq!(discover_at(&root, "HEAD", deadline()).unwrap(), at_head);
+        assert!(discover_at(&root, "no-such-rev", deadline()).is_err());
+    }
+
+    #[test]
+    fn guidance_paths() {
+        assert!(is_guidance_path("CLAUDE.md"));
+        assert!(is_guidance_path("CLAUDE.local.md"));
+        assert!(is_guidance_path("AGENT.md"));
+        assert!(is_guidance_path("AGENTS.override.md"));
+        assert!(is_guidance_path(".gemini/GEMINI.md"));
+        assert!(is_guidance_path("docs/CLAUDE.md"));
+        assert!(is_guidance_path("packages/api/AGENTS.md"));
+        assert!(is_guidance_path(".claude/rules/git.md"));
+        assert!(is_guidance_path(".claude/rules/sub/git.md"));
+        assert!(is_guidance_path("packages/api/.claude/rules/git.md"));
+        assert!(is_guidance_path(".agents/rules/style.md"));
+        assert!(is_guidance_path("packages/api/.agents/rules/style.md"));
+        assert!(is_guidance_path(".cursor/rules/ts.md"));
+        assert!(is_guidance_path(".cursor/rules/sub/react.mdc"));
+        assert!(!is_guidance_path(".cursor/rules/notes.txt"));
+        assert!(is_guidance_path(".cursorrules"));
+        assert!(is_guidance_path(".windsurfrules"));
+        assert!(is_guidance_path(".windsurf/rules/sec.md"));
+        assert!(is_guidance_path(".clinerules"));
+        assert!(is_guidance_path(".clinerules/sec.md"));
+        assert!(is_guidance_path(".github/copilot-instructions.md"));
+        assert!(is_guidance_path(".github/instructions/api.instructions.md"));
+        assert!(!is_guidance_path(".github/instructions/README.md"));
+        assert!(is_guidance_path("skills/SKILL.md"));
+        assert!(is_guidance_path(".claude/skills/a/SKILL.md"));
+        assert!(is_guidance_path(".gemini/skills/a/SKILL.md"));
+        assert!(!is_guidance_path("node_modules/pkg/CLAUDE.md"));
+        assert!(!is_guidance_path("target/CLAUDE.md"));
+        assert!(!is_guidance_path("fixtures/CLAUDE.md"));
+        assert!(!is_guidance_path(".hidden/CLAUDE.md"));
+        assert!(!is_guidance_path("skills/a/README.md"));
+        assert!(!is_guidance_path("skillsx/SKILL.md"));
+        assert!(!is_guidance_path("skills"));
+    }
+
+    #[test]
+    fn parallel_nested_walk_discovers_and_stamps_deterministically() {
+        let root = temp_dir("skills-parallel-nested");
+        for top in ["apps", "packages", "services", "tools"] {
+            for sub in ["alpha", "beta", "gamma", "delta"] {
+                write(&root, &format!("{top}/{sub}/src/index.ts"), "export const x = 1;\n");
+            }
+        }
+        write(&root, "apps/alpha/CLAUDE.md", RULE);
+        write(&root, "packages/beta/sub/AGENTS.md", RULE);
+        write(&root, "services/gamma/.claude/rules/sec.md", RULE);
+        write(&root, "tools/delta/.agents/rules/ops.md", RULE);
+
+        let (found, stamps) = discover_with_stamps(&root).unwrap();
+        assert_eq!(
+            found.files,
+            [
+                "apps/alpha/CLAUDE.md",
+                "packages/beta/sub/AGENTS.md",
+                "services/gamma/.claude/rules/sec.md",
+                "tools/delta/.agents/rules/ops.md",
+            ]
+        );
+        for f in &found.files {
+            assert!(
+                matches!(stamps.get(f), Some(InputStamp::File { .. })),
+                "missing file stamp for {f}"
+            );
+        }
+    }
+}

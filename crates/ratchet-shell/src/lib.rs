@@ -1,0 +1,1666 @@
+//! ratchet-shell: an iterative shell lexer for command boundaries, quoting,
+//! `sh -c` and known launchers. OWNER A. Pure; never panics on any input.
+//!
+//! Two passes, both iterative:
+//! 1. `tokenize` turns one script into words, operators, parentheses and
+//!    redirections. Quotes and escapes are removed; the inner scripts of
+//!    `$( ... )`, backticks and `<( ... )` are collected per word.
+//! 2. `lex` walks the tokens with an explicit stack of frames (one per
+//!    script: the command line, each `sh -c` script, each substitution) and,
+//!    inside a frame, a stack of group contexts for `( ... )` and `{ ...; }`.
+//!
+//! Anything the lexer cannot follow is reported in `Lexed::opaque` instead of
+//! being guessed.
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeSet, VecDeque};
+
+pub use ratchet_core::types::{Operator, SimpleCommand};
+
+/// Input longer than this is not lexed: `parse` returns an empty list (the
+/// caller treats it as "no match" and records a fail-open).
+pub const MAX_COMMAND_BYTES: usize = 64 * 1024;
+/// `sh -c` / substitution nesting deeper than this is not followed.
+pub const MAX_DEPTH: u8 = 8;
+/// At most this many simple commands are returned.
+pub const MAX_COMMANDS: usize = 4096;
+/// At most this many commands are listed for one written simple command
+/// (launcher chains such as `env env env ...`).
+pub const MAX_UNWRAP: usize = 16;
+/// Nested scripts are re-tokenized; the total is bounded by this many bytes.
+const NESTED_BUDGET_BYTES: usize = 4 * MAX_COMMAND_BYTES;
+
+/// Why (part of) a command line could not be followed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Opaque {
+    /// Input longer than `MAX_COMMAND_BYTES`; nothing was lexed.
+    TooLong,
+    /// Nesting beyond `MAX_DEPTH`, a launcher chain beyond `MAX_UNWRAP`, or
+    /// the nested-script budget was exhausted; the rest was not followed.
+    TooDeep,
+    /// More than `MAX_COMMANDS` simple commands; the list is cut.
+    TooMany,
+    /// A quote, substitution, group or here-document was not closed.
+    Unterminated,
+    /// A program word that is an expansion (`$CMD args`, `$(which npm) i`).
+    DynamicProgram,
+    /// Syntax the lexer only skims: `case`, function definitions, stray
+    /// parentheses.
+    Syntax,
+    /// A shell reading its script from a pipe (`curl ... | sh`).
+    StdinScript,
+}
+
+/// Result of `lex`: the simple commands plus what could not be followed.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Lexed {
+    pub commands: Vec<SimpleCommand>,
+    /// Empty when the whole input was understood.
+    pub opaque: BTreeSet<Opaque>,
+}
+
+impl Lexed {
+    pub fn is_opaque(&self) -> bool {
+        !self.opaque.is_empty()
+    }
+}
+
+/// Splits a command line into its simple commands, in source order.
+///
+/// Handles: `&&`, `||`, `;`, newlines, `|`, `|&`, `&`; single and double
+/// quotes and backslash escapes; leading `VAR=value` assignments (into
+/// `env`); redirections (dropped from `args`); `( ... )` and `{ ...; }`
+/// groups; `$( ... )` and backtick substitutions (their commands are listed
+/// at `depth + 1`); `sh|bash|zsh|dash -c '<script>'` recursion (the script's
+/// commands are listed at `depth + 1`, after the wrapper); launchers `env`,
+/// `sudo`, `nohup`, `time`, `command`, `exec`, `nice`, `timeout <n>`,
+/// `xargs` (the wrapped command is listed as its own simple command, after
+/// the wrapper). `program` is the basename of the program word.
+///
+/// `piped`, `status_masked` and `operator_after` are set as documented on
+/// `SimpleCommand`. Iterative (explicit stack), bounded by
+/// `MAX_COMMAND_BYTES` and `MAX_DEPTH`. Unterminated quotes are closed at
+/// end of input.
+pub fn parse(command_line: &str) -> Vec<SimpleCommand> {
+    lex(command_line).commands
+}
+
+/// Like `parse`, and also reports what the lexer could not follow.
+///
+/// Beyond `parse`'s documented forms this unwraps `eval '<script>'`,
+/// `find ... -exec <cmd> ;`, `env -S '<script>'`, a here-document or
+/// here-string fed to a shell (`bash <<EOF`), and the launchers `doas`,
+/// `ionice`, `stdbuf`, `setsid`, `builtin`, `watch`, `chronic`,
+/// `caffeinate`. Here-document bodies of other programs are skipped, and
+/// `#` comments are ignored. Shell keywords (`if`, `then`, `do`, ...) are
+/// not listed as commands.
+pub fn lex(command_line: &str) -> Lexed {
+    let mut opaque = BTreeSet::new();
+    let mut out: Vec<SimpleCommand> = Vec::new();
+    if command_line.len() > MAX_COMMAND_BYTES {
+        opaque.insert(Opaque::TooLong);
+        return Lexed { commands: out, opaque };
+    }
+    let mut budget = NESTED_BUDGET_BYTES;
+    let mut frames = vec![Frame::new(command_line, 0, false, false, false, Vec::new(), 0, &mut opaque)];
+    let mut nested: Vec<Nested> = Vec::new();
+    while let Some(frame) = frames.last_mut() {
+        if out.len() >= MAX_COMMANDS {
+            opaque.insert(Opaque::TooMany);
+            // Flags of the commands already listed may be incomplete: be
+            // conservative for evidence.
+            for c in &mut out {
+                c.status_masked = true;
+            }
+            break;
+        }
+        nested.clear();
+        if frame.step(&mut out, &mut opaque, &mut nested) {
+            frames.pop();
+        }
+        for n in nested.drain(..).rev() {
+            if n.depth > MAX_DEPTH || n.script.len() > budget {
+                opaque.insert(Opaque::TooDeep);
+                continue;
+            }
+            budget -= n.script.len();
+            frames.push(Frame::new(
+                &n.script,
+                n.depth,
+                n.force_masked,
+                n.conditional,
+                n.pipefail,
+                n.shell_env,
+                out.len(),
+                &mut opaque,
+            ));
+        }
+    }
+    out.truncate(MAX_COMMANDS);
+    Lexed { commands: out, opaque }
+}
+
+/// Splits one string into shell words with quotes and escapes removed and
+/// no operator handling (used for `require.commands` heads and fixtures).
+pub fn split_words(s: &str) -> Vec<String> {
+    let b = s.as_bytes();
+    let mut words = Vec::new();
+    let mut cur: Option<Vec<u8>> = None;
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b' ' | b'\t' | b'\n' | b'\r' => {
+                if let Some(w) = cur.take() {
+                    words.push(lossy(w));
+                }
+                i += 1;
+            }
+            b'\\' => {
+                if let Some(&n) = b.get(i + 1) {
+                    cur.get_or_insert_with(Vec::new).push(n);
+                }
+                i += 2;
+            }
+            b'\'' => {
+                let end = find_byte(b, i + 1, b'\'').unwrap_or(b.len());
+                cur.get_or_insert_with(Vec::new).extend_from_slice(&b[i + 1..end]);
+                i = end + 1;
+            }
+            b'"' => {
+                let w = cur.get_or_insert_with(Vec::new);
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    if b[i] == b'\\' && matches!(b.get(i + 1), Some(b'$' | b'`' | b'"' | b'\\')) {
+                        i += 1;
+                    }
+                    w.push(b[i]);
+                    i += 1;
+                }
+                i += 1;
+            }
+            c => {
+                cur.get_or_insert_with(Vec::new).push(c);
+                i += 1;
+            }
+        }
+    }
+    if let Some(w) = cur {
+        words.push(lossy(w));
+    }
+    words
+}
+
+/// Basename of a program word: the part after the last `/`.
+pub fn basename(program: &str) -> &str {
+    program.rsplit('/').next().unwrap_or(program)
+}
+
+fn lossy(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }
+}
+
+fn find_byte(b: &[u8], from: usize, needle: u8) -> Option<usize> {
+    b.get(from..)?.iter().position(|&c| c == needle).map(|p| p + from)
+}
+
+// ---------------------------------------------------------------------------
+// Pass 1: tokens
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Clone)]
+struct Word {
+    /// Unquoted text; expansions are kept as written.
+    text: String,
+    /// Any quote or escape was used (such a word is never a keyword).
+    quoted: bool,
+    /// Contains an expansion (`$x`, `${x}`, `$( )`, backticks).
+    dynamic: bool,
+    /// Length of `text` right after the last expansion.
+    last_dyn_end: usize,
+    /// `NAME=value` / `NAME+=value`: (end of name, start of value).
+    assign: Option<(usize, usize)>,
+    /// Inner scripts of command substitutions in this word.
+    subs: Vec<String>,
+}
+
+impl Word {
+    fn plain(&self) -> bool {
+        !self.quoted && !self.dynamic
+    }
+
+    fn assignment(&self) -> Option<(String, String)> {
+        let (name_end, val_start) = self.assign?;
+        Some((self.text.get(..name_end)?.to_owned(), self.text.get(val_start..)?.to_owned()))
+    }
+}
+
+#[derive(Debug)]
+enum Tok {
+    Word(Word),
+    Op(Operator),
+    LParen,
+    RParen,
+    /// A redirection target (kept only for its substitutions).
+    Redirect(Word),
+    HereString(Word),
+    /// Index into the here-document bodies.
+    Heredoc(usize),
+    Taken,
+}
+
+#[derive(Default)]
+struct WordBuf {
+    bytes: Vec<u8>,
+    quoted: bool,
+    dynamic: bool,
+    last_dyn_end: usize,
+    assign: Option<(usize, usize)>,
+    name_ok: bool,
+    subs: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Redir {
+    Plain,
+    HereString,
+    Heredoc { strip_tabs: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum St {
+    Paren,
+    Brace,
+    DQuote,
+    Backtick,
+}
+
+/// Finds the closer matching an opener whose body starts at `start`.
+/// Returns the index of the closer (or `b.len()`) and whether it was found.
+/// Iterative: nesting lives in a heap stack.
+fn scan_balanced(b: &[u8], start: usize, initial: St) -> (usize, bool) {
+    let mut stack = vec![initial];
+    let mut i = start;
+    while i < b.len() {
+        let c = b[i];
+        let next = b.get(i + 1).copied();
+        let top = *stack.last().unwrap_or(&initial);
+        if c == b'\\' {
+            i += 2;
+            continue;
+        }
+        match top {
+            St::DQuote => match c {
+                b'"' => {
+                    stack.pop();
+                }
+                b'$' if next == Some(b'(') => {
+                    stack.push(St::Paren);
+                    i += 1;
+                }
+                b'$' if next == Some(b'{') => {
+                    stack.push(St::Brace);
+                    i += 1;
+                }
+                b'`' => stack.push(St::Backtick),
+                _ => {}
+            },
+            St::Backtick => {
+                if c == b'`' {
+                    stack.pop();
+                    if stack.is_empty() {
+                        return (i, true);
+                    }
+                }
+            }
+            St::Paren | St::Brace => match c {
+                b'\'' if top == St::Paren || !stack.contains(&St::DQuote) => {
+                    i = find_byte(b, i + 1, b'\'').unwrap_or(b.len());
+                }
+                b'"' => stack.push(St::DQuote),
+                b'`' => stack.push(St::Backtick),
+                b'$' if next == Some(b'{') => {
+                    stack.push(St::Brace);
+                    i += 1;
+                }
+                b'(' if top == St::Paren || (i > start && b[i - 1] == b'$') => stack.push(St::Paren),
+                b')' if top == St::Paren => {
+                    stack.pop();
+                    if stack.is_empty() {
+                        return (i, true);
+                    }
+                }
+                b'}' if top == St::Brace => {
+                    stack.pop();
+                    if stack.is_empty() {
+                        return (i, true);
+                    }
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    (b.len(), false)
+}
+
+struct Tokenizer<'a> {
+    src: &'a str,
+    b: &'a [u8],
+    i: usize,
+    toks: Vec<Tok>,
+    heredocs: Vec<String>,
+    pending: Vec<(usize, String, bool)>,
+    w: Option<WordBuf>,
+    redir: Option<Redir>,
+    opaque: &'a mut BTreeSet<Opaque>,
+}
+
+fn tokenize(src: &str, opaque: &mut BTreeSet<Opaque>) -> (Vec<Tok>, Vec<String>) {
+    let mut t = Tokenizer {
+        src,
+        b: src.as_bytes(),
+        i: 0,
+        toks: Vec::new(),
+        heredocs: Vec::new(),
+        pending: Vec::new(),
+        w: None,
+        redir: None,
+        opaque,
+    };
+    t.run();
+    (t.toks, t.heredocs)
+}
+
+impl<'a> Tokenizer<'a> {
+    fn word(&mut self) -> &mut WordBuf {
+        self.w.get_or_insert_with(|| WordBuf { name_ok: true, ..WordBuf::default() })
+    }
+
+    fn slice(&self, from: usize, to: usize) -> &'a str {
+        let src: &'a str = self.src;
+        src.get(from..to.min(src.len())).unwrap_or("")
+    }
+
+    /// Appends quoted literal bytes.
+    fn lit(&mut self, from: usize, to: usize) {
+        let b = self.b;
+        let to = to.min(b.len());
+        let w = self.word();
+        w.quoted = true;
+        if w.assign.is_none() {
+            w.name_ok = false;
+        }
+        if from < to {
+            w.bytes.extend_from_slice(&b[from..to]);
+        }
+    }
+
+    /// Appends the raw text of an expansion.
+    fn raw_dynamic(&mut self, from: usize, to: usize) {
+        let b = self.b;
+        let to = to.min(b.len());
+        let w = self.word();
+        if from < to {
+            w.bytes.extend_from_slice(&b[from..to]);
+        }
+        w.dynamic = true;
+        w.last_dyn_end = w.bytes.len();
+        if w.assign.is_none() {
+            w.name_ok = false;
+        }
+    }
+
+    fn flush(&mut self) {
+        let Some(w) = self.w.take() else { return };
+        let word = Word {
+            text: lossy(w.bytes),
+            quoted: w.quoted,
+            dynamic: w.dynamic,
+            last_dyn_end: w.last_dyn_end,
+            assign: w.assign,
+            subs: w.subs,
+        };
+        let tok = match self.redir.take() {
+            None => Tok::Word(word),
+            Some(Redir::Plain) => Tok::Redirect(word),
+            Some(Redir::HereString) => Tok::HereString(word),
+            Some(Redir::Heredoc { strip_tabs }) => {
+                let idx = self.heredocs.len();
+                self.heredocs.push(String::new());
+                self.pending.push((idx, word.text, strip_tabs));
+                Tok::Heredoc(idx)
+            }
+        };
+        self.toks.push(tok);
+    }
+
+    fn op(&mut self, op: Operator, width: usize) {
+        self.flush();
+        self.redir = None;
+        self.toks.push(Tok::Op(op));
+        self.i += width;
+    }
+
+    fn read_heredocs(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        for (idx, delim, strip_tabs) in pending {
+            let mut body = String::new();
+            let mut closed = false;
+            while self.i < self.b.len() {
+                let end = find_byte(self.b, self.i, b'\n').unwrap_or(self.b.len());
+                let line = self.slice(self.i, end);
+                self.i = (end + 1).min(self.b.len());
+                let cmp = if strip_tabs { line.trim_start_matches('\t') } else { line };
+                if cmp.trim_end_matches('\r') == delim {
+                    closed = true;
+                    break;
+                }
+                body.push_str(line);
+                body.push('\n');
+            }
+            if !closed {
+                self.opaque.insert(Opaque::Unterminated);
+            }
+            if let Some(slot) = self.heredocs.get_mut(idx) {
+                *slot = body;
+            }
+        }
+    }
+
+    fn single_quote(&mut self) {
+        let start = self.i + 1;
+        match find_byte(self.b, start, b'\'') {
+            Some(end) => {
+                self.lit(start, end);
+                self.i = end + 1;
+            }
+            None => {
+                self.opaque.insert(Opaque::Unterminated);
+                self.lit(start, self.b.len());
+                self.i = self.b.len();
+            }
+        }
+    }
+
+    fn double_quote(&mut self) {
+        self.lit(0, 0);
+        self.i += 1;
+        loop {
+            let Some(&c) = self.b.get(self.i) else {
+                self.opaque.insert(Opaque::Unterminated);
+                return;
+            };
+            match c {
+                b'"' => {
+                    self.i += 1;
+                    return;
+                }
+                b'\\' => match self.b.get(self.i + 1) {
+                    Some(b'$' | b'`' | b'"' | b'\\') => {
+                        self.lit(self.i + 1, self.i + 2);
+                        self.i += 2;
+                    }
+                    Some(b'\n') => self.i += 2,
+                    _ => {
+                        self.lit(self.i, self.i + 1);
+                        self.i += 1;
+                    }
+                },
+                b'$' => self.dollar(true),
+                b'`' => self.backtick(),
+                _ => {
+                    self.lit(self.i, self.i + 1);
+                    self.i += 1;
+                }
+            }
+        }
+    }
+
+    /// `$'...'`: ANSI-C quoting.
+    fn ansi_c(&mut self) {
+        self.lit(0, 0);
+        self.i += 2;
+        loop {
+            let Some(&c) = self.b.get(self.i) else {
+                self.opaque.insert(Opaque::Unterminated);
+                return;
+            };
+            if c == b'\'' {
+                self.i += 1;
+                return;
+            }
+            if c != b'\\' {
+                self.lit(self.i, self.i + 1);
+                self.i += 1;
+                continue;
+            }
+            let Some(&e) = self.b.get(self.i + 1) else {
+                self.i += 1;
+                continue;
+            };
+            self.i += 2;
+            let simple = match e {
+                b'n' => Some(b'\n'),
+                b't' => Some(b'\t'),
+                b'r' => Some(b'\r'),
+                b'a' => Some(0x07),
+                b'e' | b'E' => Some(0x1b),
+                b'\\' | b'\'' | b'"' | b'?' => Some(e),
+                _ => None,
+            };
+            if let Some(v) = simple {
+                self.word().bytes.push(v);
+                continue;
+            }
+            let (radix, max, first) = match e {
+                b'x' => (16, 2, None),
+                b'0'..=b'7' => (8, 2, Some(e)),
+                _ => {
+                    self.word().bytes.extend_from_slice(&[b'\\', e]);
+                    continue;
+                }
+            };
+            let mut value: u32 = first.map(|d| u32::from(d - b'0')).unwrap_or(0);
+            let mut n = 0;
+            while n < max {
+                let Some(d) = self.b.get(self.i).and_then(|&d| (d as char).to_digit(radix)) else { break };
+                value = value * radix + d;
+                self.i += 1;
+                n += 1;
+            }
+            // A decoded byte >= 0x80 could split a character; `lossy` repairs it.
+            self.word().bytes.push((value & 0xff) as u8);
+        }
+    }
+
+    fn dollar(&mut self, in_dq: bool) {
+        let i = self.i;
+        match self.b.get(i + 1).copied() {
+            Some(b'(') if self.b.get(i + 2) == Some(&b'(') => {
+                // Arithmetic expansion `$(( ... ))`: not a command substitution,
+                // so do not emit arithmetic operands as fake commands.
+                let (end, ok) = scan_balanced(self.b, i + 2, St::Paren);
+                if !ok {
+                    self.opaque.insert(Opaque::Unterminated);
+                }
+                let inner = self.slice(i + 3, end.saturating_sub(1));
+                let sub = (inner.contains("$(") || inner.contains('`')).then(|| inner.to_owned());
+                self.raw_dynamic(i, end + 1);
+                if let Some(sub) = sub {
+                    self.word().subs.push(sub);
+                }
+                self.i = (end + 1).min(self.b.len());
+            }
+            Some(b'(') => {
+                let (end, ok) = scan_balanced(self.b, i + 2, St::Paren);
+                if !ok {
+                    self.opaque.insert(Opaque::Unterminated);
+                }
+                let inner = self.slice(i + 2, end).to_owned();
+                self.raw_dynamic(i, end + 1);
+                self.word().subs.push(inner);
+                self.i = (end + 1).min(self.b.len());
+            }
+            Some(b'{') => {
+                let (end, ok) = scan_balanced(self.b, i + 2, St::Brace);
+                if !ok {
+                    self.opaque.insert(Opaque::Unterminated);
+                }
+                let inner = self.slice(i + 2, end);
+                // `${x:-$(cmd)}`: lex the body so the substitution is seen.
+                let sub = (inner.contains("$(") || inner.contains('`')).then(|| inner.to_owned());
+                self.raw_dynamic(i, end + 1);
+                if let Some(sub) = sub {
+                    self.word().subs.push(sub);
+                }
+                self.i = (end + 1).min(self.b.len());
+            }
+            Some(b'\'') if !in_dq => self.ansi_c(),
+            Some(b'"') if !in_dq => self.i += 1,
+            Some(c) if c.is_ascii_alphabetic() || c == b'_' => {
+                let mut j = i + 1;
+                while self.b.get(j).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
+                    j += 1;
+                }
+                self.raw_dynamic(i, j);
+                self.i = j;
+            }
+            Some(c) if c.is_ascii_digit() || matches!(c, b'?' | b'!' | b'#' | b'$' | b'*' | b'@' | b'-') => {
+                self.raw_dynamic(i, i + 2);
+                self.i = i + 2;
+            }
+            _ => {
+                let w = self.word();
+                w.bytes.push(b'$');
+                w.name_ok = w.assign.is_some();
+                self.i += 1;
+            }
+        }
+    }
+
+    fn backtick(&mut self) {
+        let start = self.i + 1;
+        let mut j = start;
+        let mut inner: Vec<u8> = Vec::new();
+        let mut closed = false;
+        while j < self.b.len() {
+            match self.b[j] {
+                b'\\' if matches!(self.b.get(j + 1), Some(b'`' | b'\\' | b'$')) => {
+                    inner.push(self.b[j + 1]);
+                    j += 2;
+                }
+                b'`' => {
+                    closed = true;
+                    break;
+                }
+                c => {
+                    inner.push(c);
+                    j += 1;
+                }
+            }
+        }
+        if !closed {
+            self.opaque.insert(Opaque::Unterminated);
+        }
+        self.raw_dynamic(self.i, j + 1);
+        self.word().subs.push(lossy(inner));
+        self.i = (j + 1).min(self.b.len());
+    }
+
+    /// `<( ... )` / `>( ... )` at `self.i`.
+    fn process_substitution(&mut self) {
+        let i = self.i;
+        let (end, ok) = scan_balanced(self.b, i + 2, St::Paren);
+        if !ok {
+            self.opaque.insert(Opaque::Unterminated);
+        }
+        let inner = self.slice(i + 2, end).to_owned();
+        self.raw_dynamic(i, end + 1);
+        self.word().subs.push(inner);
+        self.i = (end + 1).min(self.b.len());
+    }
+
+    fn redirect(&mut self, c: u8) {
+        // A leading file descriptor number belongs to the redirection.
+        let fd_only = self.w.as_ref().is_some_and(|w| !w.quoted && !w.dynamic && w.bytes.iter().all(u8::is_ascii_digit));
+        if fd_only && self.redir.is_none() {
+            self.w = None;
+        } else {
+            self.flush();
+        }
+        let n1 = self.b.get(self.i + 1).copied();
+        let n2 = self.b.get(self.i + 2).copied();
+        if n1 == Some(b'(') {
+            self.process_substitution();
+            return;
+        }
+        let (kind, width) = match (c, n1, n2) {
+            (b'<', Some(b'<'), Some(b'<')) => (Redir::HereString, 3),
+            (b'<', Some(b'<'), Some(b'-')) => (Redir::Heredoc { strip_tabs: true }, 3),
+            (b'<', Some(b'<'), _) => (Redir::Heredoc { strip_tabs: false }, 2),
+            (b'<', Some(b'&' | b'>'), _) => (Redir::Plain, 2),
+            (b'>', Some(b'>' | b'&' | b'|'), _) => (Redir::Plain, 2),
+            _ => (Redir::Plain, 1),
+        };
+        self.redir = Some(kind);
+        self.i += width;
+    }
+
+    fn run(&mut self) {
+        while let Some(&c) = self.b.get(self.i) {
+            let next = self.b.get(self.i + 1).copied();
+            match c {
+                b' ' | b'\t' | b'\r' => {
+                    self.flush();
+                    self.i += 1;
+                }
+                b'\n' => {
+                    self.flush();
+                    self.redir = None;
+                    self.i += 1;
+                    if !self.pending.is_empty() {
+                        self.read_heredocs();
+                    }
+                    self.toks.push(Tok::Op(Operator::Seq));
+                }
+                b'\\' => match next {
+                    Some(b'\n') => self.i += 2,
+                    Some(_) => {
+                        self.lit(self.i + 1, self.i + 2);
+                        self.i += 2;
+                    }
+                    None => self.i += 1,
+                },
+                b'\'' => self.single_quote(),
+                b'"' => self.double_quote(),
+                b'$' => self.dollar(false),
+                b'`' => self.backtick(),
+                b'#' if self.w.is_none() => {
+                    self.i = find_byte(self.b, self.i, b'\n').unwrap_or(self.b.len());
+                }
+                b';' => {
+                    let width = if matches!(next, Some(b';' | b'&')) { 2 } else { 1 };
+                    self.op(Operator::Seq, width);
+                }
+                b'&' => match next {
+                    Some(b'>') => {
+                        self.flush();
+                        self.i += if self.b.get(self.i + 2) == Some(&b'>') { 3 } else { 2 };
+                        self.redir = Some(Redir::Plain);
+                    }
+                    Some(b'&') => self.op(Operator::And, 2),
+                    _ => self.op(Operator::Background, 1),
+                },
+                b'|' => match next {
+                    Some(b'|') => self.op(Operator::Or, 2),
+                    Some(b'&') => self.op(Operator::Pipe, 2),
+                    _ => self.op(Operator::Pipe, 1),
+                },
+                b'(' => {
+                    let array = self.w.as_ref().is_some_and(|w| w.assign.is_some_and(|(_, v)| v == w.bytes.len()));
+                    if array {
+                        // `name=( ... )`: an array assignment, kept as one word.
+                        let (end, ok) = scan_balanced(self.b, self.i + 1, St::Paren);
+                        if !ok {
+                            self.opaque.insert(Opaque::Unterminated);
+                        }
+                        self.lit(self.i, end + 1);
+                        self.i = (end + 1).min(self.b.len());
+                    } else {
+                        self.flush();
+                        self.redir = None;
+                        self.toks.push(Tok::LParen);
+                        self.i += 1;
+                    }
+                }
+                b')' => {
+                    self.flush();
+                    self.redir = None;
+                    self.toks.push(Tok::RParen);
+                    self.i += 1;
+                }
+                b'<' | b'>' => self.redirect(c),
+                _ => {
+                    let w = self.word();
+                    if w.assign.is_none() && w.name_ok {
+                        let len = w.bytes.len();
+                        if c == b'_' || c.is_ascii_alphabetic() || (c.is_ascii_digit() && len > 0) {
+                            // still a name
+                        } else if c == b'=' && len > 0 {
+                            w.assign = Some((len, len + 1));
+                        } else if c == b'+' && next == Some(b'=') && len > 0 {
+                            w.assign = Some((len, len + 2));
+                        } else {
+                            w.name_ok = false;
+                        }
+                    }
+                    w.bytes.push(c);
+                    self.i += 1;
+                }
+            }
+        }
+        self.flush();
+        if !self.pending.is_empty() {
+            self.opaque.insert(Opaque::Unterminated);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pass 2: structure
+// ---------------------------------------------------------------------------
+
+/// Maximum number of frame-scoped shell variable assignments carried forward.
+const MAX_SHELL_ENV: usize = 64;
+
+fn set_env(env: &mut Vec<(String, String)>, name: String, value: String) {
+    if let Some(pair) = env.iter_mut().find(|(k, _)| k == &name) {
+        pair.1 = value;
+    } else if env.len() < MAX_SHELL_ENV {
+        env.push((name, value));
+    }
+}
+
+fn merge_env(base: &[(String, String)], overlay: Vec<(String, String)>) -> Vec<(String, String)> {
+    if base.is_empty() {
+        return overlay;
+    }
+    let mut merged = base.to_vec();
+    for (k, v) in overlay {
+        set_env(&mut merged, k, v);
+    }
+    merged
+}
+
+struct Nested {
+    script: String,
+    depth: u8,
+    force_masked: bool,
+    /// The script itself runs conditionally (`true || sh -c '...'`).
+    conditional: bool,
+    /// Initial `pipefail` state (e.g. `bash -o pipefail -c '...'`).
+    pipefail: bool,
+    /// Environment carried into the nested shell invocation.
+    shell_env: Vec<(String, String)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Root,
+    Paren,
+    Brace,
+}
+
+/// One list context: the frame root, a `( ... )` or a `{ ...; }`.
+/// All indexes are positions in the output list.
+struct Ctx {
+    kind: Group,
+    depth: u8,
+    /// Start of the current and-or list.
+    list_start: usize,
+    /// Start of the current pipeline and of its latest member.
+    pipe_start: usize,
+    member_start: usize,
+    members: u32,
+    negated: bool,
+    /// Set by `;`: everything before this index becomes masked as soon as
+    /// another command begins.
+    seq_mark: Option<usize>,
+    masked_upto: usize,
+    /// The commands of the latest simple command (for `operator_after`).
+    last: (usize, usize),
+    /// `set -o pipefail` is in effect: a failing pipeline member fails the
+    /// pipeline, so non-last members are not masked.
+    pipefail: bool,
+    /// Bare `VAR=value` assignments (and `export VAR=value`) carried forward
+    /// to subsequent commands in this shell scope.
+    shell_env: Vec<(String, String)>,
+    /// Every command of this context may not run at all (the group is on
+    /// the right of `||`, or is a function body).
+    conditional: bool,
+    /// The current pipeline is on the right of `||`.
+    after_or: bool,
+    /// Set by `||`: the commands in this range become masked unless the
+    /// next command is `exit N` / `return N` with a non-zero status
+    /// (`pnpm test || exit 1` keeps the failure).
+    or_mark: Option<(usize, usize)>,
+}
+
+/// `exit`, `exit 1`, `return 2`: leaves with a failure status.
+fn exits_nonzero(cmd: &SimpleCommand) -> bool {
+    matches!(cmd.program.as_str(), "exit" | "return")
+        && match cmd.args.first() {
+            None => true,
+            Some(code) => cmd.args.len() == 1 && code.parse::<u32>().is_ok_and(|n| n != 0),
+        }
+}
+
+impl Ctx {
+    fn new(kind: Group, depth: u8, at: usize) -> Ctx {
+        Ctx {
+            kind,
+            depth,
+            list_start: at,
+            pipe_start: at,
+            member_start: at,
+            members: 0,
+            negated: false,
+            seq_mark: None,
+            masked_upto: at,
+            last: (at, at),
+            pipefail: false,
+            shell_env: Vec::new(),
+            conditional: false,
+            after_or: false,
+            or_mark: None,
+        }
+    }
+
+    /// Applies a pending `||` mask (what follows is not a plain `exit N`).
+    fn flush_or(&mut self, out: &mut [SimpleCommand]) {
+        if let Some((from, to)) = self.or_mark.take() {
+            mask(out, from, to);
+        }
+    }
+
+    fn begin_member(&mut self, out: &mut [SimpleCommand]) {
+        let len = out.len();
+        if let Some(end) = self.seq_mark.take() {
+            mask(out, self.masked_upto, end);
+            self.masked_upto = self.masked_upto.max(end);
+        }
+        if self.members == 0 {
+            self.pipe_start = len;
+        }
+        self.member_start = len;
+        self.members += 1;
+    }
+
+    fn end_pipeline(&mut self, out: &mut [SimpleCommand]) {
+        let len = out.len();
+        if self.members > 1 {
+            for c in out.iter_mut().take(len).skip(self.pipe_start) {
+                c.piped = true;
+            }
+            if !self.pipefail {
+                mask(out, self.pipe_start, self.member_start);
+            }
+        }
+        if self.negated && self.members > 0 {
+            mask(out, self.pipe_start, len);
+        }
+        self.members = 0;
+        self.negated = false;
+    }
+
+    fn operator(&mut self, op: Operator, out: &mut [SimpleCommand]) {
+        let len = out.len();
+        for c in out.iter_mut().take(self.last.1.min(len)).skip(self.last.0) {
+            if c.operator_after.is_none() && !(c.depth > self.depth && c.status_masked) {
+                c.operator_after = Some(op);
+            }
+        }
+        self.last = (len, len);
+        self.flush_or(out);
+        match op {
+            Operator::Pipe => {}
+            Operator::And => {
+                self.end_pipeline(out);
+                self.after_or = false;
+            }
+            Operator::Or => {
+                self.end_pipeline(out);
+                self.or_mark = Some((self.list_start, len));
+                self.after_or = true;
+            }
+            Operator::Seq => {
+                self.end_pipeline(out);
+                self.seq_mark = Some(len);
+                self.list_start = len;
+                self.after_or = false;
+            }
+            Operator::Background => {
+                self.end_pipeline(out);
+                mask(out, self.list_start, len);
+                self.list_start = len;
+                self.after_or = false;
+            }
+        }
+    }
+}
+
+fn mask(out: &mut [SimpleCommand], from: usize, to: usize) {
+    let to = to.min(out.len());
+    for c in out.iter_mut().take(to).skip(from) {
+        c.status_masked = true;
+    }
+}
+
+/// The simple command being collected.
+#[derive(Default)]
+struct Cur {
+    started: bool,
+    env: Vec<(String, String)>,
+    words: Vec<Word>,
+    subs: Vec<String>,
+    /// Here-document body or here-string text.
+    stdin_script: Option<String>,
+}
+
+impl Cur {
+    /// Inside `[[ ... ]]`, where `&&`, `||` and parentheses are not operators.
+    fn in_test(&self) -> bool {
+        self.words.first().is_some_and(|w| w.plain() && w.text == "[[") && !self.words.iter().any(|w| w.text == "]]")
+    }
+}
+
+/// One script being walked: the command line, an `sh -c` script, a
+/// substitution body.
+struct Frame {
+    toks: Vec<Tok>,
+    heredocs: Vec<String>,
+    pos: usize,
+    ctxs: Vec<Ctx>,
+    cur: Cur,
+    /// Dropping the words of `for x in ...` / `case x in` / `function f`.
+    swallow: bool,
+    start: usize,
+    force_masked: bool,
+    /// The whole script may not run (its launcher was conditional).
+    conditional: bool,
+    /// Open `if` / `while` / `until` / `for` / `case` constructs: commands
+    /// inside may run zero times, or their status is only tested.
+    compound: u32,
+    /// The next `{ ...; }` is a function body.
+    fn_pending: bool,
+    /// Extend `top.last` to `out.len()` when resuming after a script wrapper's
+    /// nested frame (`sh -c '...' | tail`), so the trailing operator propagates
+    /// to the inner command.
+    extend_last: bool,
+}
+
+impl Frame {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        script: &str,
+        depth: u8,
+        force_masked: bool,
+        conditional: bool,
+        pipefail: bool,
+        shell_env: Vec<(String, String)>,
+        start: usize,
+        opaque: &mut BTreeSet<Opaque>,
+    ) -> Frame {
+        let (toks, heredocs) = tokenize(script, opaque);
+        let mut root = Ctx::new(Group::Root, depth, start);
+        root.conditional = conditional;
+        root.pipefail = pipefail;
+        root.shell_env = shell_env;
+        Frame {
+            toks,
+            heredocs,
+            pos: 0,
+            ctxs: vec![root],
+            cur: Cur::default(),
+            swallow: false,
+            start,
+            force_masked,
+            conditional,
+            compound: 0,
+            fn_pending: false,
+            extend_last: false,
+        }
+    }
+
+    fn top(&mut self) -> &mut Ctx {
+        if self.ctxs.is_empty() {
+            let mut root = Ctx::new(Group::Root, 0, self.start);
+            root.conditional = self.conditional;
+            self.ctxs.push(root);
+        }
+        let last = self.ctxs.len() - 1;
+        &mut self.ctxs[last]
+    }
+
+    fn begin(&mut self, out: &mut [SimpleCommand]) {
+        if !self.cur.started {
+            self.cur.started = true;
+            self.top().begin_member(out);
+        }
+    }
+
+    fn open_group(&mut self, kind: Group, out: &mut [SimpleCommand]) {
+        let fn_body = kind == Group::Brace && std::mem::take(&mut self.fn_pending);
+        let top = self.top();
+        top.begin_member(out);
+        // A group after `||` is not a plain `exit N`.
+        top.flush_or(out);
+        let depth = if kind == Group::Paren { top.depth.saturating_add(1) } else { top.depth };
+        let mut ctx = Ctx::new(kind, depth, out.len());
+        ctx.pipefail = top.pipefail;
+        ctx.shell_env = top.shell_env.clone();
+        ctx.conditional = top.conditional || top.after_or || fn_body;
+        self.ctxs.push(ctx);
+    }
+
+    fn close_group(&mut self, kind: Group, out: &mut [SimpleCommand], opaque: &mut BTreeSet<Opaque>) {
+        if self.ctxs.len() > 1 && self.top().kind == kind {
+            self.top().end_pipeline(out);
+            self.top().flush_or(out);
+            self.ctxs.pop();
+        } else {
+            opaque.insert(Opaque::Syntax);
+        }
+    }
+
+    /// Advances until the frame is finished (returns true) or nested scripts
+    /// must be walked first (returns false with `nested` filled).
+    fn step(&mut self, out: &mut Vec<SimpleCommand>, opaque: &mut BTreeSet<Opaque>, nested: &mut Vec<Nested>) -> bool {
+        if self.extend_last {
+            self.top().last.1 = out.len();
+            self.extend_last = false;
+        }
+        loop {
+            if out.len() >= MAX_COMMANDS {
+                return false;
+            }
+            if self.pos >= self.toks.len() {
+                if self.cur.started {
+                    self.finish(out, opaque, nested);
+                    if !nested.is_empty() {
+                        return false;
+                    }
+                    continue;
+                }
+                if self.ctxs.len() > 1 {
+                    opaque.insert(Opaque::Unterminated);
+                }
+                while let Some(mut c) = self.ctxs.pop() {
+                    c.end_pipeline(out);
+                    c.flush_or(out);
+                }
+                if self.force_masked {
+                    mask(out, self.start, usize::MAX);
+                }
+                return true;
+            }
+            let terminator = matches!(self.toks[self.pos], Tok::Op(_) | Tok::LParen | Tok::RParen);
+            if terminator {
+                if self.cur.in_test() && !matches!(self.toks[self.pos], Tok::Op(Operator::Seq | Operator::Pipe | Operator::Background)) {
+                    self.pos += 1;
+                    continue;
+                }
+                if self.cur.started {
+                    if matches!(self.toks[self.pos], Tok::LParen) && !self.cur.words.is_empty() {
+                        // `f() { ...; }` or a stray parenthesis.
+                        opaque.insert(Opaque::Syntax);
+                        self.fn_pending = true;
+                    }
+                    self.finish(out, opaque, nested);
+                    if !nested.is_empty() {
+                        return false;
+                    }
+                    continue;
+                }
+            }
+            let tok = std::mem::replace(&mut self.toks[self.pos], Tok::Taken);
+            self.pos += 1;
+            match tok {
+                Tok::Taken => {}
+                Tok::Op(op) => {
+                    self.swallow = false;
+                    self.top().operator(op, out);
+                }
+                Tok::LParen => {
+                    self.swallow = false;
+                    self.open_group(Group::Paren, out);
+                }
+                Tok::RParen => {
+                    self.swallow = false;
+                    self.close_group(Group::Paren, out, opaque);
+                }
+                Tok::Redirect(w) => {
+                    if !w.subs.is_empty() {
+                        self.begin(out);
+                        self.cur.subs.extend(w.subs);
+                    }
+                }
+                Tok::HereString(w) => {
+                    self.begin(out);
+                    self.cur.subs.extend(w.subs);
+                    self.cur.stdin_script = Some(w.text);
+                }
+                Tok::Heredoc(idx) => {
+                    self.begin(out);
+                    self.cur.stdin_script = self.heredocs.get_mut(idx).map(std::mem::take);
+                }
+                Tok::Word(w) => self.word(w, out, opaque),
+            }
+        }
+    }
+
+    fn word(&mut self, mut w: Word, out: &mut [SimpleCommand], opaque: &mut BTreeSet<Opaque>) {
+        if self.swallow {
+            if w.plain() && w.text == "{" {
+                self.swallow = false;
+                self.open_group(Group::Brace, out);
+            }
+            return;
+        }
+        if !self.cur.started && w.plain() {
+            match w.text.as_str() {
+                "then" | "else" | "elif" | "do" => return,
+                "if" | "while" | "until" => {
+                    self.compound = self.compound.saturating_add(1);
+                    return;
+                }
+                "fi" | "done" | "esac" => {
+                    self.compound = self.compound.saturating_sub(1);
+                    return;
+                }
+                "!" => {
+                    self.top().negated = true;
+                    return;
+                }
+                "{" => {
+                    self.open_group(Group::Brace, out);
+                    return;
+                }
+                "}" => {
+                    self.close_group(Group::Brace, out, opaque);
+                    return;
+                }
+                "for" | "select" => {
+                    self.compound = self.compound.saturating_add(1);
+                    self.swallow = true;
+                    return;
+                }
+                "case" => {
+                    self.compound = self.compound.saturating_add(1);
+                    self.swallow = true;
+                    opaque.insert(Opaque::Syntax);
+                    return;
+                }
+                "function" => {
+                    self.fn_pending = true;
+                    self.swallow = true;
+                    opaque.insert(Opaque::Syntax);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        self.begin(out);
+        self.cur.subs.append(&mut w.subs);
+        if self.cur.words.is_empty() {
+            if let Some(pair) = w.assignment() {
+                self.cur.env.push(pair);
+                return;
+            }
+        }
+        self.cur.words.push(w);
+    }
+
+    /// Emits the collected simple command, the commands it wraps, and the
+    /// scripts to walk next.
+    fn finish(&mut self, out: &mut Vec<SimpleCommand>, opaque: &mut BTreeSet<Opaque>, nested: &mut Vec<Nested>) {
+        let mut cur = std::mem::take(&mut self.cur);
+        let in_compound = self.compound > 0;
+        let ctx = self.top();
+        let depth = ctx.depth;
+        let inner_depth = depth.saturating_add(1);
+        let later_member = ctx.members > 1;
+        let conditional = ctx.conditional || ctx.after_or || in_compound;
+        let first = out.len();
+        let base_env = ctx.shell_env.clone();
+        for script in cur.subs.drain(..) {
+            nested.push(Nested {
+                script,
+                depth: inner_depth,
+                force_masked: true,
+                conditional,
+                pipefail: false,
+                shell_env: base_env.clone(),
+            });
+        }
+        let words = &cur.words;
+        // Bare variable assignments (`HUSKY=0; export HUSKY; git commit`): carry
+        // them forward to subsequent commands in the same shell scope so they
+        // cannot bypass env/pattern rules.
+        if words.is_empty() && !cur.env.is_empty() {
+            for ctx in self.ctxs.iter_mut().rev() {
+                for (k, v) in &cur.env {
+                    set_env(&mut ctx.shell_env, k.clone(), v.clone());
+                }
+                if ctx.kind == Group::Paren {
+                    break;
+                }
+            }
+        }
+        let mut queue: VecDeque<(WrappedRange, bool)> = VecDeque::new();
+        queue.push_back(((0, words.len(), merge_env(&base_env, std::mem::take(&mut cur.env))), conditional));
+        let mut emitted = 0;
+        let mut exported: Vec<(String, String)> = Vec::new();
+        let mut unset_names: Vec<String> = Vec::new();
+        while let Some(((a, b, env), conditional)) = queue.pop_front() {
+            if a >= b || b > words.len() {
+                continue;
+            }
+            if emitted >= MAX_UNWRAP {
+                opaque.insert(Opaque::TooDeep);
+                break;
+            }
+            emitted += 1;
+            let w0 = &words[a];
+            let program = basename(&w0.text).to_owned();
+            if w0.dynamic && (program.is_empty() || w0.text.len() - program.len() < w0.last_dyn_end) {
+                opaque.insert(Opaque::DynamicProgram);
+            }
+            if emitted == 1 && program == "export" {
+                for w in &words[a + 1..b] {
+                    if let Some(pair) = w.assignment() {
+                        exported.push(pair);
+                    }
+                }
+            } else if emitted == 1 && program == "unset" {
+                for w in &words[a + 1..b] {
+                    if !w.text.starts_with('-') {
+                        unset_names.push(w.text.clone());
+                    }
+                }
+            }
+            let args: Vec<String> = words[a + 1..b].iter().map(|w| w.text.clone()).collect();
+            let mut text = program.clone();
+            for arg in &args {
+                text.push(' ');
+                text.push_str(arg);
+            }
+            let cmd_env = env.clone();
+            out.push(SimpleCommand {
+                program: program.clone(),
+                program_raw: w0.text.clone(),
+                args,
+                env,
+                text,
+                depth,
+                piped: false,
+                status_masked: false,
+                operator_after: None,
+                conditional,
+            });
+            let rest = &words[a + 1..b];
+            // These run their command zero or many times, or forever.
+            let inner_conditional = conditional || matches!(program.as_str(), "find" | "watch" | "xargs");
+            match unwrap_command(&program, rest) {
+                Unwrap::None => {}
+                Unwrap::Wrapped(ranges) => {
+                    for (s, e, wrap_env) in ranges {
+                        queue.push_back(((a + 1 + s, a + 1 + e, merge_env(&cmd_env, wrap_env)), inner_conditional));
+                    }
+                }
+                Unwrap::Script { script, pipefail } => {
+                    nested.push(Nested {
+                        script,
+                        depth: inner_depth,
+                        force_masked: false,
+                        conditional,
+                        pipefail,
+                        shell_env: cmd_env,
+                    });
+                    self.extend_last = true;
+                }
+                Unwrap::Stdin { pipefail } => match cur.stdin_script.take() {
+                    Some(script) => {
+                        nested.push(Nested {
+                            script,
+                            depth: inner_depth,
+                            force_masked: false,
+                            conditional,
+                            pipefail,
+                            shell_env: cmd_env,
+                        });
+                        self.extend_last = true;
+                    }
+                    None if later_member => {
+                        opaque.insert(Opaque::StdinScript);
+                    }
+                    None => {}
+                },
+            }
+        }
+        if !exported.is_empty() {
+            for ctx in self.ctxs.iter_mut().rev() {
+                for (k, v) in &exported {
+                    set_env(&mut ctx.shell_env, k.clone(), v.clone());
+                }
+                if ctx.kind == Group::Paren {
+                    break;
+                }
+            }
+        }
+        if !unset_names.is_empty() {
+            for ctx in self.ctxs.iter_mut().rev() {
+                ctx.shell_env.retain(|(k, _)| !unset_names.iter().any(|u| u == k));
+                if ctx.kind == Group::Paren {
+                    break;
+                }
+            }
+        }
+        // `a || exit 1` keeps a's failure; anything else after `||` hides it.
+        let keeps_failure = out.get(first).is_some_and(exits_nonzero);
+        // `set -o pipefail` for the rest of this shell (up to a subshell).
+        let pipefail = out.get(first).filter(|c| c.program == "set" && !conditional).and_then(|c| {
+            let mut value = None;
+            for pair in c.args.windows(2) {
+                if pair[1] == "pipefail" && pair[0].len() >= 2 && pair[0].ends_with('o') {
+                    match pair[0].as_bytes()[0] {
+                        b'-' => value = Some(true),
+                        b'+' => value = Some(false),
+                        _ => {}
+                    }
+                }
+            }
+            value
+        });
+        if let Some(on) = pipefail {
+            for ctx in self.ctxs.iter_mut().rev() {
+                ctx.pipefail = on;
+                if ctx.kind == Group::Paren {
+                    break;
+                }
+            }
+        }
+        let top = self.top();
+        if keeps_failure {
+            top.or_mark = None;
+        } else {
+            top.flush_or(out);
+        }
+        top.last = (first, out.len());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wrappers: shells, launchers, eval, find -exec
+// ---------------------------------------------------------------------------
+
+/// Start and end in a word list, plus the environment given to the command.
+type WrappedRange = (usize, usize, Vec<(String, String)>);
+
+enum Unwrap {
+    None,
+    /// Ranges of the argument list that are commands of their own, each with
+    /// the environment assignments the wrapper gives it.
+    Wrapped(Vec<WrappedRange>),
+    /// A script to lex one level deeper.
+    Script { script: String, pipefail: bool },
+    /// A shell that reads its script from standard input.
+    Stdin { pipefail: bool },
+}
+
+const SHELLS: [&str; 6] = ["ash", "bash", "dash", "ksh", "sh", "zsh"];
+
+struct Launcher {
+    name: &'static str,
+    /// Short options that take a value.
+    val_short: &'static str,
+    /// Long options that take a separate value.
+    val_long: &'static [&'static str],
+    /// Positional arguments before the command (`timeout 5 cmd`).
+    positional: usize,
+    /// Accepts `NAME=value` before the command.
+    assigns: bool,
+}
+
+const fn launcher(
+    name: &'static str,
+    val_short: &'static str,
+    val_long: &'static [&'static str],
+    positional: usize,
+    assigns: bool,
+) -> Launcher {
+    Launcher { name, val_short, val_long, positional, assigns }
+}
+
+const LAUNCHERS: &[Launcher] = &[
+    launcher("builtin", "", &[], 0, false),
+    launcher("caffeinate", "tw", &[], 0, false),
+    launcher("chronic", "", &[], 0, false),
+    launcher("command", "", &[], 0, false),
+    launcher("doas", "uC", &[], 0, false),
+    launcher("env", "uC", &["--unset", "--chdir"], 0, true),
+    launcher("exec", "a", &[], 0, false),
+    launcher("ionice", "cn", &["--class", "--classdata"], 0, false),
+    launcher("nice", "n", &["--adjustment"], 0, false),
+    launcher("nohup", "", &[], 0, false),
+    launcher("setsid", "", &[], 0, false),
+    launcher("stdbuf", "ioe", &["--input", "--output", "--error"], 0, false),
+    launcher(
+        "sudo",
+        "ughpCDRrtTU",
+        &["--user", "--group", "--host", "--prompt", "--chdir", "--chroot", "--role", "--type", "--other-user", "--close-from", "--command-timeout"],
+        0,
+        true,
+    ),
+    launcher("time", "fo", &["--format", "--output"], 0, false),
+    launcher("timeout", "sk", &["--signal", "--kill-after"], 1, false),
+    launcher("watch", "nd", &["--interval"], 0, false),
+    launcher(
+        "xargs",
+        "IEnPLsda",
+        &["--max-args", "--max-procs", "--max-lines", "--max-chars", "--delimiter", "--arg-file", "--eof"],
+        0,
+        false,
+    ),
+];
+
+fn unwrap_command(program: &str, args: &[Word]) -> Unwrap {
+    if SHELLS.contains(&program) {
+        return shell_script(args);
+    }
+    match program {
+        "eval" => {
+            if args.is_empty() {
+                return Unwrap::None;
+            }
+            let script: Vec<&str> = args.iter().map(|w| w.text.as_str()).collect();
+            return Unwrap::Script { script: script.join(" "), pipefail: false };
+        }
+        "find" => {
+            let mut ranges = Vec::new();
+            let mut i = 0;
+            while i < args.len() {
+                if matches!(args[i].text.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                    let start = i + 1;
+                    let mut end = start;
+                    while end < args.len() && !matches!(args[end].text.as_str(), ";" | "+") {
+                        end += 1;
+                    }
+                    if end > start {
+                        ranges.push((start, end, Vec::new()));
+                    }
+                    i = end;
+                }
+                i += 1;
+            }
+            return if ranges.is_empty() { Unwrap::None } else { Unwrap::Wrapped(ranges) };
+        }
+        _ => {}
+    }
+    let Some(l) = LAUNCHERS.iter().find(|l| l.name == program) else {
+        return Unwrap::None;
+    };
+    let mut env = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let w = &args[i];
+        let t = w.text.as_str();
+        if t == "--" {
+            i += 1;
+            break;
+        }
+        if l.assigns {
+            if let Some(pair) = w.assignment() {
+                env.push(pair);
+                i += 1;
+                continue;
+            }
+        }
+        if let Some(long) = t.strip_prefix("--") {
+            if program == "env" && (t == "--split-string" || long.starts_with("split-string=")) {
+                return env_split_string(long.strip_prefix("split-string=").unwrap_or(""), &args[i + 1..]);
+            }
+            i += if !t.contains('=') && l.val_long.contains(&t) { 2 } else { 1 };
+            continue;
+        }
+        if t.len() > 1 && t.starts_with('-') {
+            let cluster = &t[1..];
+            if program == "command" && cluster.contains(['v', 'V']) {
+                // `command -v npm` looks a program up; it does not run it.
+                return Unwrap::None;
+            }
+            if program == "env" {
+                if let Some(p) = cluster.find('S') {
+                    return env_split_string(&cluster[p + 1..], &args[i + 1..]);
+                }
+            }
+            // A value-taking option at the end of the cluster consumes the
+            // next word; anywhere else the rest of the word is its value.
+            let takes = cluster.chars().position(|c| l.val_short.contains(c));
+            let last = cluster.chars().count().saturating_sub(1);
+            i += if takes == Some(last) { 2 } else { 1 };
+            continue;
+        }
+        break;
+    }
+    i = i.saturating_add(l.positional);
+    if i < args.len() {
+        Unwrap::Wrapped(vec![(i, args.len(), env)])
+    } else {
+        Unwrap::None
+    }
+}
+
+/// `env -S 'cmd args' more`: the string is split into a command line.
+fn env_split_string(attached: &str, rest: &[Word]) -> Unwrap {
+    let mut parts: Vec<&str> = Vec::new();
+    if !attached.is_empty() {
+        parts.push(attached);
+    }
+    parts.extend(rest.iter().map(|w| w.text.as_str()));
+    if parts.is_empty() {
+        Unwrap::None
+    } else {
+        Unwrap::Script { script: parts.join(" "), pipefail: false }
+    }
+}
+
+/// What a shell invocation runs: `-c <script>`, a script file, or stdin.
+fn shell_script(args: &[Word]) -> Unwrap {
+    let mut has_c = false;
+    let mut pipefail = false;
+    let mut i = 0;
+    while i < args.len() {
+        let t = args[i].text.as_str();
+        if t == "--" {
+            i += 1;
+            break;
+        }
+        if t.starts_with("--") {
+            i += if matches!(t, "--rcfile" | "--init-file") { 2 } else { 1 };
+            continue;
+        }
+        if t.len() > 1 && (t.starts_with('-') || t.starts_with('+')) {
+            let cluster = &t[1..];
+            if t.starts_with('-') && cluster.contains('c') {
+                has_c = true;
+            }
+            // `-o option` / `+o option` / `-O shopt` take the next word.
+            if cluster.ends_with('o') {
+                if let Some(opt) = args.get(i + 1) {
+                    if opt.text == "pipefail" {
+                        pipefail = t.starts_with('-');
+                    }
+                }
+                i += 2;
+            } else if cluster.ends_with('O') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    match args.get(i) {
+        Some(w) if has_c => Unwrap::Script { script: w.text.clone(), pipefail },
+        Some(_) => Unwrap::None,
+        None => Unwrap::Stdin { pipefail },
+    }
+}
+
+#[cfg(test)]
+mod tests;

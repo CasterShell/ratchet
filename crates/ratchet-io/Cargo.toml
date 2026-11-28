@@ -1,0 +1,16 @@
+[package]
+name = "ratchet-io"
+description = "Ratchet IO: git children, state directory, settings.local.json."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ratchet-core = { workspace = true }
+ratchet-shell = { workspace = true }
+ratchet-syntax = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+anyhow = { workspace = true }

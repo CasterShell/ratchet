@@ -1,0 +1,596 @@
+use super::*;
+
+fn texts(s: &str) -> Vec<String> {
+    parse(s).into_iter().map(|c| c.text).collect()
+}
+
+fn programs(s: &str) -> Vec<String> {
+    parse(s).into_iter().map(|c| c.program).collect()
+}
+
+fn find<'a>(cmds: &'a [SimpleCommand], program: &str) -> &'a SimpleCommand {
+    cmds.iter().find(|c| c.program == program).unwrap_or_else(|| panic!("no {program} in {cmds:?}"))
+}
+
+#[test]
+fn simple_command() {
+    let cmds = parse("npm i zod");
+    assert_eq!(cmds.len(), 1);
+    let c = &cmds[0];
+    assert_eq!(c.program, "npm");
+    assert_eq!(c.program_raw, "npm");
+    assert_eq!(c.args, ["i", "zod"]);
+    assert_eq!(c.text, "npm i zod");
+    assert_eq!(c.depth, 0);
+    assert!(!c.piped && !c.status_masked);
+    assert_eq!(c.operator_after, None);
+    assert!(!lex("npm i zod").is_opaque());
+}
+
+#[test]
+fn empty_and_blank() {
+    assert!(parse("").is_empty());
+    assert!(parse("   \n\t ").is_empty());
+    assert!(parse("# just a comment").is_empty());
+    assert!(parse(";;; && ||").is_empty());
+}
+
+#[test]
+fn compound_operators() {
+    let cmds = parse("cd services/api && npx tsc || echo failed; ls | wc -l & true");
+    let p: Vec<&str> = cmds.iter().map(|c| c.program.as_str()).collect();
+    assert_eq!(p, ["cd", "npx", "echo", "ls", "wc", "true"]);
+    let ops: Vec<Option<Operator>> = cmds.iter().map(|c| c.operator_after).collect();
+    assert_eq!(
+        ops,
+        [
+            Some(Operator::And),
+            Some(Operator::Or),
+            Some(Operator::Seq),
+            Some(Operator::Pipe),
+            Some(Operator::Background),
+            None
+        ]
+    );
+}
+
+#[test]
+fn newlines_and_continuations() {
+    assert_eq!(texts("echo a\nnpm ci\n"), ["echo a", "npm ci"]);
+    assert_eq!(texts("npm \\\n  install \\\n  lodash"), ["npm install lodash"]);
+    assert_eq!(texts("echo a |& cat"), ["echo a", "cat"]);
+}
+
+#[test]
+fn quotes_and_escapes() {
+    assert_eq!(parse("echo 'a b' \"c d\" e\\ f")[0].args, ["a b", "c d", "e f"]);
+    assert_eq!(texts("echo npm is not used"), ["echo npm is not used"]);
+    assert_eq!(texts("echo 'npm i && yarn'"), ["echo npm i && yarn"]);
+    assert_eq!(texts("echo \"a; npm i\""), ["echo a; npm i"]);
+    assert_eq!(parse("echo \"a \\\"q\\\" \\$x\"")[0].args, ["a \"q\" $x"]);
+    assert_eq!(parse("echo $'a\\tb\\x41'")[0].args, ["a\tbA"]);
+    assert_eq!(parse("echo ''")[0].args, [""]);
+}
+
+#[test]
+fn quoted_program_words_are_unquoted() {
+    assert_eq!(programs("'npm' i"), ["npm"]);
+    assert_eq!(programs("n\"\"pm i"), ["npm"]);
+    assert_eq!(programs("\\npm i"), ["npm"]);
+    assert_eq!(programs("n\\pm i"), ["npm"]);
+}
+
+#[test]
+fn basename_of_program() {
+    let c = &parse("/usr/local/bin/npm ci")[0];
+    assert_eq!(c.program, "npm");
+    assert_eq!(c.program_raw, "/usr/local/bin/npm");
+    assert_eq!(c.text, "npm ci");
+    assert_eq!(programs("./node_modules/.bin/yarn add x"), ["yarn"]);
+    assert_eq!(basename("/usr/bin/npm"), "npm");
+    assert_eq!(basename("npm"), "npm");
+    assert_eq!(basename("dir/"), "");
+}
+
+#[test]
+fn env_prefixes() {
+    let c = &parse("HUSKY=0 CI=\"a b\" git commit -m msg")[0];
+    assert_eq!(c.program, "git");
+    assert_eq!(c.env, [("HUSKY".to_owned(), "0".to_owned()), ("CI".to_owned(), "a b".to_owned())]);
+    assert_eq!(c.args, ["commit", "-m", "msg"]);
+    assert_eq!(c.text, "git commit -m msg");
+    // An assignment after the program word is an argument.
+    assert_eq!(parse("make CC=gcc")[0].args, ["CC=gcc"]);
+    // Assignment only: no command.
+    assert!(parse("FOO=bar").is_empty());
+    // A quoted name is not an assignment.
+    assert_eq!(programs("'A'=b c"), ["A=b"]);
+    assert_eq!(parse("A+=x cmd")[0].env, [("A".to_owned(), "x".to_owned())]);
+    assert_eq!(programs("arr=(1 2 3) cmd"), ["cmd"]);
+}
+
+#[test]
+fn redirections_are_dropped() {
+    assert_eq!(texts("npm test > out.log 2>&1"), ["npm test"]);
+    assert_eq!(texts("npm test 2>/dev/null >>log"), ["npm test"]);
+    assert_eq!(texts("npm test &> all.log"), ["npm test"]);
+    assert_eq!(texts("cat < in.txt"), ["cat"]);
+    assert_eq!(texts(">out npm test"), ["npm test"]);
+    assert_eq!(texts("echo 2 > f"), ["echo 2"]);
+    assert_eq!(texts("npm test 2>&1 | tee log"), ["npm test", "tee log"]);
+}
+
+#[test]
+fn sh_c_recursion() {
+    let cmds = parse("sh -c 'yarn test'");
+    assert_eq!(cmds.len(), 2);
+    assert_eq!(cmds[0].program, "sh");
+    assert_eq!(cmds[0].depth, 0);
+    assert_eq!(cmds[1].text, "yarn test");
+    assert_eq!(cmds[1].depth, 1);
+
+    assert_eq!(programs("bash -lc \"cd x && npx tsc\""), ["bash", "cd", "npx"]);
+    assert_eq!(programs("/bin/bash -e -o pipefail -c 'npm ci' name"), ["bash", "npm"]);
+    assert_eq!(programs("zsh -c 'npm i'; dash -c 'yarn'"), ["zsh", "npm", "dash", "yarn"]);
+    // A script file is not a script string.
+    assert_eq!(programs("bash build.sh npm"), ["bash"]);
+    assert_eq!(programs("bash -x build.sh"), ["bash"]);
+}
+
+#[test]
+fn nested_sh_c() {
+    let cmds = parse("sh -c \"bash -c 'npx tsc'\"");
+    let p: Vec<(&str, u8)> = cmds.iter().map(|c| (c.program.as_str(), c.depth)).collect();
+    assert_eq!(p, [("sh", 0), ("bash", 1), ("npx", 2)]);
+}
+
+#[test]
+fn sh_c_order_is_wrapper_then_script_then_rest() {
+    assert_eq!(programs("echo a && sh -c 'npm i; yarn' && echo b"), ["echo", "sh", "npm", "yarn", "echo"]);
+}
+
+#[test]
+fn launchers() {
+    assert_eq!(programs("sudo npm i"), ["sudo", "npm"]);
+    assert_eq!(programs("sudo -u root -E npm i"), ["sudo", "npm"]);
+    assert_eq!(programs("env npm i"), ["env", "npm"]);
+    assert_eq!(programs("env -i -u HOME npm i"), ["env", "npm"]);
+    assert_eq!(programs("nohup npm start &"), ["nohup", "npm"]);
+    assert_eq!(programs("time -p npm test"), ["time", "npm"]);
+    assert_eq!(programs("command npm i"), ["command", "npm"]);
+    assert_eq!(programs("exec -a x npm i"), ["exec", "npm"]);
+    assert_eq!(programs("nice -n 10 npm i"), ["nice", "npm"]);
+    assert_eq!(programs("nice -n10 npm i"), ["nice", "npm"]);
+    assert_eq!(programs("timeout 30 npm test"), ["timeout", "npm"]);
+    assert_eq!(programs("timeout -s KILL --kill-after=5 30s npm test"), ["timeout", "npm"]);
+    assert_eq!(programs("echo x | xargs -n 1 -I{} npm i {}"), ["echo", "xargs", "npm"]);
+    assert_eq!(programs("stdbuf -oL npm test"), ["stdbuf", "npm"]);
+    assert_eq!(programs("sudo -- npm i"), ["sudo", "npm"]);
+    // Launcher chains and a shell at the end.
+    assert_eq!(programs("sudo env nice npm i"), ["sudo", "env", "nice", "npm"]);
+    assert_eq!(programs("sudo sh -c 'npm i'"), ["sudo", "sh", "npm"]);
+    assert_eq!(programs("timeout 5 env bash -c 'yarn'"), ["timeout", "env", "bash", "yarn"]);
+    // Lookups do not run the program.
+    assert_eq!(programs("command -v npm"), ["command"]);
+    // A launcher with nothing to launch.
+    assert_eq!(programs("env"), ["env"]);
+    assert_eq!(programs("timeout 5"), ["timeout"]);
+}
+
+#[test]
+fn launcher_text_and_env() {
+    let cmds = parse("env HUSKY=0 FOO=1 git commit");
+    assert_eq!(cmds[0].text, "env HUSKY=0 FOO=1 git commit");
+    assert_eq!(cmds[1].text, "git commit");
+    assert_eq!(cmds[1].env, [("HUSKY".to_owned(), "0".to_owned()), ("FOO".to_owned(), "1".to_owned())]);
+    assert_eq!(cmds[1].depth, 0);
+    let cmds = parse("sudo /usr/bin/npm ci");
+    assert_eq!(cmds[1].program, "npm");
+    assert_eq!(cmds[1].program_raw, "/usr/bin/npm");
+}
+
+#[test]
+fn env_split_string_and_eval() {
+    assert_eq!(programs("env -S 'npm i' x"), ["env", "npm"]);
+    assert_eq!(programs("eval 'npm i && yarn'"), ["eval", "npm", "yarn"]);
+    assert_eq!(parse("eval npm i")[1].depth, 1);
+}
+
+#[test]
+fn find_exec() {
+    assert_eq!(programs("find . -name '*.js' -exec npm i {} \\;"), ["find", "npm"]);
+    assert_eq!(programs("find . -exec sh -c 'yarn' \\; -execdir npx tsc +"), ["find", "sh", "npx", "yarn"]);
+}
+
+#[test]
+fn substitutions() {
+    let cmds = parse("echo $(npm root -g)/x `yarn bin`");
+    let p: Vec<(&str, u8, bool)> = cmds.iter().map(|c| (c.program.as_str(), c.depth, c.status_masked)).collect();
+    assert_eq!(p, [("echo", 0, false), ("npm", 1, true), ("yarn", 1, true)]);
+    assert_eq!(programs("X=$(npm ci) echo \"v: $(yarn -v)\""), ["echo", "npm", "yarn"]);
+    assert_eq!(programs("echo $(echo $(npx x))"), ["echo", "echo", "npx"]);
+    assert_eq!(programs("diff <(npm ls) <(yarn list)"), ["diff", "npm", "yarn"]);
+    assert_eq!(programs("echo ${X:-$(npm ci)}").last().map(String::as_str), Some("npm"));
+    // A closing parenthesis inside quotes does not end the substitution.
+    assert_eq!(programs("echo $(echo ')' && npm i)"), ["echo", "echo", "npm"]);
+    // Single quotes keep it literal.
+    assert_eq!(programs("echo '$(npm i)'"), ["echo"]);
+    // Arithmetic expansion `$((...))` does not emit fake commands.
+    assert_eq!(programs("echo $((1 + 2))"), ["echo"]);
+    assert_eq!(programs("echo $(( (1 + 2) * 3 ))"), ["echo"]);
+    assert_eq!(programs("echo $(( $(npm root) + 1 ))").into_iter().filter(|p| p == "npm").count(), 1);
+}
+
+#[test]
+fn bare_env_assignments_carry_forward_in_scope() {
+    let cmds = parse("HUSKY=0; export HUSKY; git commit -m wip");
+    assert_eq!(cmds.len(), 2);
+    assert_eq!(cmds[0].program, "export");
+    assert_eq!(cmds[0].env, [("HUSKY".to_owned(), "0".to_owned())]);
+    assert_eq!(cmds[1].program, "git");
+    assert_eq!(cmds[1].env, [("HUSKY".to_owned(), "0".to_owned())]);
+
+    // Later assignment overwrites; `unset` removes; subshell does not leak out.
+    let cmds = parse("HUSKY=0; HUSKY=1; git commit");
+    assert_eq!(find(&cmds, "git").env, [("HUSKY".to_owned(), "1".to_owned())]);
+    let cmds = parse("HUSKY=0; unset HUSKY; git commit");
+    assert!(find(&cmds, "git").env.is_empty());
+    let cmds = parse("(HUSKY=0; echo hi); git commit");
+    assert_eq!(find(&cmds, "echo").env, [("HUSKY".to_owned(), "0".to_owned())]);
+    assert!(find(&cmds, "git").env.is_empty());
+    let cmds = parse("HUSKY=0; (git commit)");
+    assert_eq!(find(&cmds, "git").env, [("HUSKY".to_owned(), "0".to_owned())]);
+}
+
+#[test]
+fn shell_script_propagates_pipefail() {
+    assert!(!find(&parse("bash -o pipefail -c 'pnpm test | tail -20'"), "pnpm").status_masked);
+    assert!(!find(&parse("bash -euo pipefail -c 'pnpm test | tail -20'"), "pnpm").status_masked);
+    assert!(find(&parse("bash -o pipefail +o pipefail -c 'pnpm test | tail -20'"), "pnpm").status_masked);
+    assert!(!find(&parse("bash -o pipefail <<EOF\npnpm test | tail -20\nEOF"), "pnpm").status_masked);
+}
+
+#[test]
+fn groups() {
+    let cmds = parse("(cd a && npm i) && { yarn; npx x; }");
+    let p: Vec<(&str, u8)> = cmds.iter().map(|c| (c.program.as_str(), c.depth)).collect();
+    assert_eq!(p, [("cd", 1), ("npm", 1), ("yarn", 0), ("npx", 0)]);
+    assert!(!lex("(cd a && npm i) && { yarn; npx x; }").is_opaque());
+}
+
+#[test]
+fn keywords() {
+    assert_eq!(programs("if npm ci; then yarn; else npx x; fi"), ["npm", "yarn", "npx"]);
+    assert_eq!(programs("for f in a b; do npm i $f; done"), ["npm"]);
+    assert_eq!(programs("while true; do npm test; done"), ["true", "npm"]);
+    assert_eq!(programs("! npm test"), ["npm"]);
+    assert_eq!(programs("[[ -f a && -f b ]] && npm i"), ["[[", "npm"]);
+    // Quoted keywords are ordinary words.
+    assert_eq!(programs("'if' x"), ["if"]);
+    assert_eq!(texts("echo if then fi"), ["echo if then fi"]);
+}
+
+#[test]
+fn case_and_functions_are_skimmed_and_flagged() {
+    let l = lex("case $x in a) npm i ;; esac");
+    assert!(l.opaque.contains(&Opaque::Syntax));
+    assert!(l.commands.iter().any(|c| c.program == "npm"));
+    let l = lex("f() { npm i; }; f");
+    assert!(l.opaque.contains(&Opaque::Syntax));
+    assert!(l.commands.iter().any(|c| c.text == "npm i"));
+    let l = lex("function g { yarn; }");
+    assert!(l.commands.iter().any(|c| c.program == "yarn"));
+}
+
+#[test]
+fn heredocs() {
+    // The body of a here-document is data, not commands.
+    assert_eq!(programs("cat <<EOF > notes.txt\nnpm install\nyarn add x\nEOF\necho done"), ["cat", "echo"]);
+    assert_eq!(programs("cat <<'EOF' | wc -l\nnpm i\nEOF"), ["cat", "wc"]);
+    assert_eq!(programs("cat <<-EOF\n\tnpm i\n\tEOF\nls"), ["cat", "ls"]);
+    // Fed to a shell, it is a script.
+    assert_eq!(programs("bash <<EOF\nnpm install\nEOF"), ["bash", "npm"]);
+    assert_eq!(programs("sh -s <<'X'\nyarn\nX\necho ok"), ["sh", "yarn", "echo"]);
+    assert_eq!(programs("bash <<< 'npx tsc'"), ["bash", "npx"]);
+    assert_eq!(programs("cat <<< 'npx tsc'"), ["cat"]);
+    assert!(lex("cat <<EOF\nnpm i").opaque.contains(&Opaque::Unterminated));
+}
+
+#[test]
+fn comments() {
+    assert_eq!(texts("echo a # npm i\nls"), ["echo a", "ls"]);
+    assert_eq!(texts("echo a#b"), ["echo a#b"]);
+    assert_eq!(texts("# npm i\nyarn"), ["yarn"]);
+}
+
+#[test]
+fn piped_flag() {
+    let cmds = parse("pnpm test | tee log");
+    assert!(cmds[0].piped && cmds[0].status_masked);
+    assert!(cmds[1].piped && !cmds[1].status_masked);
+    let cmds = parse("pnpm test && echo ok");
+    assert!(!cmds[0].piped && !cmds[1].piped);
+    // Commands inside a piped shell script are piped too.
+    let cmds = parse("sh -c 'pnpm test' | tail");
+    assert!(find(&cmds, "pnpm").piped);
+    assert!(find(&cmds, "pnpm").status_masked);
+    let cmds = parse("(pnpm test; ls) | cat");
+    assert!(cmds.iter().all(|c| c.piped));
+    let cmds = parse("a | b && pnpm test");
+    assert!(!find(&cmds, "pnpm").piped);
+}
+
+#[test]
+fn status_masking() {
+    let masked = |s: &str| find(&parse(s), "pnpm").status_masked;
+    assert!(!masked("pnpm test"));
+    assert!(!masked("pnpm test;"));
+    assert!(!masked("pnpm test\n"));
+    assert!(!masked("pnpm test # ; true"));
+    assert!(!masked("cd x && pnpm test"));
+    assert!(!masked("pnpm test && echo ok"));
+    assert!(!masked("cd x; pnpm test"));
+    assert!(!masked("FOO=1 pnpm test 2>&1"));
+    assert!(!masked("timeout 60 pnpm test"));
+    assert!(!masked("sh -c 'pnpm test'"));
+    assert!(!masked("(cd x && pnpm test)"));
+    assert!(!masked("{ pnpm test; }"));
+    assert!(!masked("if true; then pnpm test; fi"));
+
+    assert!(masked("pnpm test || true"));
+    assert!(masked("pnpm test; true"));
+    assert!(masked("pnpm test\ntrue"));
+    assert!(masked("pnpm test &"));
+    assert!(masked("pnpm test & wait"));
+    assert!(masked("! pnpm test"));
+    assert!(masked("pnpm test | cat"));
+    assert!(masked("pnpm test && lint || true"));
+    assert!(masked("echo $(pnpm test)"));
+    assert!(masked("echo `pnpm test`"));
+    assert!(masked("sh -c 'pnpm test' || true"));
+    assert!(masked("sh -c 'pnpm test; true'"));
+    assert!(masked("sh -c 'pnpm test'; echo $?"));
+    assert!(masked("(pnpm test) || true"));
+    assert!(masked("(pnpm test; true)"));
+    assert!(masked("{ pnpm test; } ; echo done"));
+    assert!(masked("timeout 60 pnpm test || echo failed"));
+    assert!(masked("if pnpm test; then echo ok; fi"));
+
+    // Only the masked side is masked.
+    let cmds = parse("a || pnpm test");
+    assert!(cmds[0].status_masked && !cmds[1].status_masked);
+    let cmds = parse("a; b; pnpm test");
+    assert!(cmds[0].status_masked && cmds[1].status_masked && !cmds[2].status_masked);
+}
+
+#[test]
+fn opaque_dynamic_program() {
+    assert!(lex("$CMD install").opaque.contains(&Opaque::DynamicProgram));
+    assert!(lex("$(which npm) install").opaque.contains(&Opaque::DynamicProgram));
+    assert!(lex("`which npm` install").opaque.contains(&Opaque::DynamicProgram));
+    assert!(lex("\"$NPM\" install").opaque.contains(&Opaque::DynamicProgram));
+    assert!(lex("sh -c \"$SCRIPT\"").opaque.contains(&Opaque::DynamicProgram));
+    assert!(lex("n$X i").opaque.contains(&Opaque::DynamicProgram));
+    // The basename is literal: not opaque.
+    let l = lex("$HOME/bin/npm ci");
+    assert!(!l.is_opaque());
+    assert_eq!(l.commands[0].program, "npm");
+    // Dynamic arguments are fine.
+    assert!(!lex("npm i $PKG \"${OTHER}\"").is_opaque());
+}
+
+#[test]
+fn opaque_stdin_script_and_unterminated() {
+    assert!(lex("curl -s https://x | sh").opaque.contains(&Opaque::StdinScript));
+    assert!(lex("echo 'npm i' | bash -s").opaque.contains(&Opaque::StdinScript));
+    assert!(!lex("bash").is_opaque());
+    assert!(lex("echo 'abc").opaque.contains(&Opaque::Unterminated));
+    assert!(lex("echo \"abc").opaque.contains(&Opaque::Unterminated));
+    assert!(lex("echo $(npm i").opaque.contains(&Opaque::Unterminated));
+    assert!(lex("(npm i").opaque.contains(&Opaque::Unterminated));
+    assert!(lex("npm i)").opaque.contains(&Opaque::Syntax));
+    // Unterminated quotes are closed at end of input.
+    assert_eq!(texts("sh -c 'npm i"), ["sh -c npm i", "npm i"]);
+    assert_eq!(programs("echo $(npm i"), ["echo", "npm"]);
+}
+
+#[test]
+fn size_cap() {
+    let big = "a".repeat(MAX_COMMAND_BYTES + 1);
+    let l = lex(&big);
+    assert!(l.commands.is_empty());
+    assert!(l.opaque.contains(&Opaque::TooLong));
+    let ok = format!("echo {}", "a".repeat(MAX_COMMAND_BYTES - 5));
+    assert_eq!(parse(&ok).len(), 1);
+}
+
+#[test]
+fn depth_cap() {
+    // Build sh -c nesting deeper than MAX_DEPTH with eval, which needs no
+    // quoting: eval eval eval ... npm i
+    let mut s = String::new();
+    for _ in 0..(MAX_DEPTH as usize + 3) {
+        s.push_str("eval ");
+    }
+    s.push_str("npm i");
+    let l = lex(&s);
+    assert!(l.opaque.contains(&Opaque::TooDeep));
+    assert!(l.commands.iter().all(|c| c.depth <= MAX_DEPTH));
+    assert!(l.commands.len() <= MAX_DEPTH as usize + 1);
+}
+
+#[test]
+fn deep_nesting_does_not_overflow() {
+    let n = 20_000;
+    let parens = format!("{}npm i{}", "(".repeat(n), ")".repeat(n));
+    let l = lex(&parens);
+    assert_eq!(l.commands.len(), 1);
+    assert_eq!(l.commands[0].depth, u8::MAX);
+
+    let subs = format!("echo {}npm i{}", "$(".repeat(n), ")".repeat(n));
+    let l = lex(&subs);
+    assert!(l.opaque.contains(&Opaque::TooDeep));
+    assert!(l.commands.len() <= MAX_DEPTH as usize + 1);
+
+    let braces = format!("{}x{}", "${".repeat(n), "}".repeat(n));
+    let _ = lex(&braces);
+    let ticks = "`".repeat(n);
+    let _ = lex(&ticks);
+    let quotes = "\"$(".repeat(n);
+    let _ = lex(&quotes);
+}
+
+#[test]
+fn launcher_chain_cap() {
+    let s = "env ".repeat(10_000) + "npm i";
+    let l = lex(&s);
+    assert!(l.opaque.contains(&Opaque::TooDeep));
+    assert_eq!(l.commands.len(), MAX_UNWRAP);
+}
+
+#[test]
+fn command_count_cap() {
+    let s = "a;".repeat(MAX_COMMANDS + 50);
+    let l = lex(&s);
+    assert_eq!(l.commands.len(), MAX_COMMANDS);
+    assert!(l.opaque.contains(&Opaque::TooMany));
+    assert!(l.commands.iter().all(|c| c.status_masked));
+}
+
+#[test]
+fn never_panics_on_junk() {
+    let seeds = [
+        "", "\\", "'", "\"", "`", "$", "$(", "${", "$((", "<(", "<<", "<<<", "<<-", "&>", ">&", "|&", ";;", "(", ")",
+        "{", "}", "!", "#", "=", "+=", "a=(", "$'\\x", "$'\\", "\n", "é", "日本語 'ü", "sh -c", "env -S", "find -exec",
+        "eval", "xargs", "timeout", "[[", "]]", "case", "for", "function", "2>", "<<EOF\n", "\\\n", "\u{0}", "a\u{0}b",
+    ];
+    // Every pair of seeds, with and without a space: a cheap deterministic fuzz.
+    for a in seeds {
+        for b in seeds {
+            for sep in ["", " "] {
+                let s = format!("{a}{sep}{b}");
+                let l = lex(&s);
+                for c in &l.commands {
+                    assert_eq!(c.program, basename(&c.program_raw));
+                    assert!(c.text.starts_with(&c.program));
+                }
+                let _ = split_words(&s);
+            }
+        }
+    }
+    // Every prefix of a busy command line (also cuts multi-byte characters
+    // only at boundaries).
+    let busy = "A=1 sudo -u x sh -c \"echo $(npm i 'é' | cat) && `yarn`\" <<EOF 2>&1 || { (true); }\nbody ü\nEOF\nfor i in 1; do $X; done # c";
+    for (i, _) in busy.char_indices() {
+        let _ = lex(&busy[..i]);
+    }
+}
+
+#[test]
+fn deterministic() {
+    let s = "cd a && sudo sh -c 'npm i | cat' ; echo $(yarn) || true";
+    assert_eq!(lex(s), lex(s));
+}
+
+#[test]
+fn unicode_is_preserved() {
+    assert_eq!(parse("echo 'héllo wörld' 日本")[0].args, ["héllo wörld", "日本"]);
+    assert_eq!(parse("echo \\é")[0].args, ["é"]);
+}
+
+#[test]
+fn split_words_basic() {
+    assert_eq!(split_words("pnpm test"), ["pnpm", "test"]);
+    assert_eq!(split_words("  cargo   test  --all "), ["cargo", "test", "--all"]);
+    assert_eq!(split_words("sh -c 'a b' \"c d\" e\\ f"), ["sh", "-c", "a b", "c d", "e f"]);
+    assert_eq!(split_words("a && b | c"), ["a", "&&", "b", "|", "c"]);
+    assert_eq!(split_words("''"), [""]);
+    assert!(split_words("").is_empty());
+    assert_eq!(split_words("'unterminated x"), ["unterminated x"]);
+}
+
+/// Review finding: `set -o pipefail; pnpm test | tail -5` and
+/// `pnpm test || exit 1` keep the test's exit status.
+#[test]
+fn pipefail_and_exit_on_failure_keep_the_status() {
+    for line in [
+        "set -o pipefail; pnpm test | tail -5",
+        "set -o pipefail && pnpm test 2>&1 | tail -20",
+        "set -euo pipefail\npnpm test | tee out.log",
+        "pnpm test || exit 1",
+        "pnpm test || exit",
+        "pnpm test || return 2",
+        "cd app && pnpm test || exit 1",
+        "yes | pnpm test",
+    ] {
+        let cmds = parse(line);
+        assert!(!find(&cmds, "pnpm").status_masked, "{line}");
+        assert!(!find(&cmds, "pnpm").conditional, "{line}");
+    }
+    for line in [
+        "pnpm test | tail -5",
+        "pnpm test 2>&1 | tee out.log",
+        "set +o pipefail; pnpm test | tail",
+        "set -o pipefail; set +o pipefail; pnpm test | tail",
+        "(set -o pipefail); pnpm test | tail",
+        "true || set -o pipefail; pnpm test | tail",
+        "pnpm test || exit 0",
+        "pnpm test || true",
+        "pnpm test || echo failed",
+        "pnpm test || { echo failed; exit 1; }",
+        "pnpm test ||",
+    ] {
+        let cmds = parse(line);
+        assert!(find(&cmds, "pnpm").status_masked, "{line}");
+    }
+    // The pipeline members are still marked as piped.
+    assert!(find(&parse("set -o pipefail; pnpm test | tail"), "pnpm").piped);
+    // A subshell inherits pipefail; a nested shell does not.
+    assert!(!find(&parse("set -o pipefail; (pnpm test | tail)"), "pnpm").status_masked);
+    assert!(find(&parse("set -o pipefail; sh -c 'pnpm test | tail'"), "pnpm").status_masked);
+    assert!(!find(&parse("sh -c 'set -o pipefail; pnpm test | tail'"), "pnpm").status_masked);
+}
+
+/// Review finding: a test command that may never have executed is not
+/// evidence.
+#[test]
+fn conditional_commands_are_flagged() {
+    for line in [
+        "true || pnpm test",
+        "true || { pnpm test; }",
+        "true || (cd app && pnpm test)",
+        "true || sh -c 'pnpm test'",
+        "if false; then pnpm test; fi",
+        "if pnpm test; then echo ok; fi",
+        "while false; do pnpm test; done",
+        "for f in $FILES; do pnpm test; done",
+        "f() { pnpm test; }",
+        "function f { pnpm test; }",
+        "xargs pnpm test < files",
+        "watch pnpm test",
+        "find . -name x -exec pnpm test ;",
+        "case $x in a) pnpm test;; esac",
+    ] {
+        let cmds = parse(line);
+        assert!(find(&cmds, "pnpm").conditional, "{line}");
+    }
+    for line in [
+        "pnpm test",
+        "cd app && pnpm test",
+        "true && pnpm test",
+        "false || true && pnpm test",
+        "true || echo x; pnpm test",
+        "if true; then echo x; fi; pnpm test",
+        "for f in a b; do echo $f; done && pnpm test",
+        "{ pnpm test; }",
+        "(cd app && pnpm test)",
+        "time pnpm test",
+        "timeout 600 pnpm test",
+        "env CI=1 pnpm test",
+        "sh -c 'pnpm test'",
+        "f() { echo x; }; pnpm test",
+    ] {
+        let cmds = parse(line);
+        assert!(!find(&cmds, "pnpm").conditional, "{line}");
+    }
+}

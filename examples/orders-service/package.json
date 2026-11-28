@@ -1,0 +1,8 @@
+{
+  "name": "orders-service",
+  "version": "0.3.0",
+  "type": "module",
+  "packageManager": "pnpm@12.23.0",
+  "scripts": { "test": "node --test test/", "lint": "node scripts/lint.js" },
+  "dependencies": { "ms": "2.1.2" }
+}

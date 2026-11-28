@@ -1,0 +1,279 @@
+//! Where things live. OWNER C.
+
+use std::path::{Component, Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+/// Repo-relative path of the committed rules file.
+pub const CHECKS_FILE: &str = ".ratchet/checks.yaml";
+/// Repo-relative path of the per-machine settings file with the hooks block.
+pub const SETTINGS_LOCAL_FILE: &str = ".claude/settings.local.json";
+
+/// Finds the repo root by walking up from `cwd` to the first directory that
+/// contains `.git` (file or directory). No child process. `None` outside a
+/// repo.
+pub fn repo_root(cwd: &Path) -> Option<PathBuf> {
+    let start = if cwd.is_absolute() {
+        cwd.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(cwd)
+    };
+    let mut dir: Option<&Path> = Some(start.as_path());
+    while let Some(d) = dir {
+        if d.join(".git").symlink_metadata().is_ok() {
+            return Some(d.to_path_buf());
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+/// Lowercase hex of `bytes`.
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Stable id of a repo on this machine: the first 16 hex characters of the
+/// SHA-256 of the canonical root path.
+pub fn repo_id(root: &Path) -> String {
+    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let digest = Sha256::digest(canonical.as_os_str().as_encoded_bytes());
+    hex(&digest[..8])
+}
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    match std::env::var_os(name) {
+        Some(v) if !v.is_empty() => Some(PathBuf::from(v)),
+        _ => None,
+    }
+}
+
+/// `$RATCHET_STATE_DIR/<repo-id>` if set (tests), else
+/// `$XDG_STATE_HOME/ratchet/<repo-id>`, else
+/// `~/.local/state/ratchet/<repo-id>`. Not created.
+pub fn state_dir(root: &Path) -> PathBuf {
+    let id = repo_id(root);
+    if let Some(dir) = env_path("RATCHET_STATE_DIR") {
+        return dir.join(id);
+    }
+    // The XDG spec says a relative value is invalid and must be ignored.
+    if let Some(dir) = env_path("XDG_STATE_HOME").filter(|d| d.is_absolute()) {
+        return dir.join("ratchet").join(id);
+    }
+    let home = env_path("HOME").unwrap_or_else(|| PathBuf::from("/"));
+    home.join(".local").join("state").join("ratchet").join(id)
+}
+
+/// `<root>/.ratchet/checks.yaml`.
+pub fn checks_path(root: &Path) -> PathBuf {
+    root.join(CHECKS_FILE)
+}
+
+/// `<root>/.claude/settings.local.json`.
+pub fn settings_local_path(root: &Path) -> PathBuf {
+    root.join(SETTINGS_LOCAL_FILE)
+}
+
+/// True when `path` looks like an ephemeral build or temporary path
+/// (`/target/debug/`, `/target/release/`, `/tmp/`) that can vanish on
+/// `cargo clean` or reboot.
+pub fn is_ephemeral_binary(path: &Path) -> bool {
+    let text = path.to_string_lossy().replace('\\', "/");
+    text.contains("/target/debug/")
+        || text.contains("/target/release/")
+        || text.starts_with("target/debug/")
+        || text.starts_with("target/release/")
+        || text.starts_with("/tmp/")
+        || text.contains("/tmp/")
+}
+
+/// True when `a` and `b` refer to the same underlying file (by canonical path
+/// or Unix device+inode).
+fn same_file(a: &Path, b: &Path, b_canon: Option<&Path>) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ac), Some(bc)) = (a.canonicalize(), b_canon) {
+        if ac == bc {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Resolves the hook binary path given `exe`, optional `PATH`, and optional
+/// `argv[0]`, preserving symlinks when a stable `PATH` entry or `argv[0]`
+/// points to the same file as `exe`.
+fn resolve_hook_binary(
+    exe: &Path,
+    path_env: Option<&std::ffi::OsStr>,
+    argv0: Option<&std::ffi::OsStr>,
+) -> PathBuf {
+    let exe_canon = exe.canonicalize().ok();
+    let bin_name = if cfg!(windows) { "ratchet.exe" } else { "ratchet" };
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            if !dir.is_absolute() {
+                continue;
+            }
+            let candidate = dir.join(bin_name);
+            if candidate.exists() && same_file(&candidate, exe, exe_canon.as_deref()) {
+                return candidate;
+            }
+        }
+    }
+    if let Some(a0) = argv0.filter(|s| !s.is_empty()) {
+        let p = Path::new(a0);
+        if p.is_absolute() && p.exists() && same_file(p, exe, exe_canon.as_deref()) {
+            return p.to_path_buf();
+        }
+    }
+    exe.to_path_buf()
+}
+
+/// The path hook entries name: `$RATCHET_BIN` if set; else a stable
+/// un-canonicalized `ratchet` entry on `PATH` (or absolute `argv[0]`) pointing
+/// to the same file as `current_exe()`; else un-canonicalized `current_exe()`.
+pub fn hook_binary_path() -> PathBuf {
+    if let Some(bin) = env_path("RATCHET_BIN") {
+        return bin;
+    }
+    match std::env::current_exe() {
+        Ok(exe) => resolve_hook_binary(
+            &exe,
+            std::env::var_os("PATH").as_deref(),
+            std::env::args_os().next().as_deref(),
+        ),
+        Err(_) => PathBuf::from("ratchet"),
+    }
+}
+
+/// Lexical normalisation: drops `.`, resolves `..` against earlier
+/// components. `None` when `..` would climb above the root.
+fn normalize(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Some(out)
+}
+
+/// Makes a harness-supplied path (absolute, or relative to `cwd`)
+/// repo-relative with `/` separators, without touching the filesystem.
+/// `None` when it is outside the repo.
+pub fn repo_relative(root: &Path, cwd: &Path, path: &str) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    let p = Path::new(path);
+    let abs = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
+    let abs = normalize(&abs)?;
+    let root = normalize(root)?;
+    let rel = abs.strip_prefix(&root).ok()?;
+    let parts: Vec<&str> = rel
+        .components()
+        .map(|c| c.as_os_str().to_str())
+        .collect::<Option<Vec<_>>>()?;
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_paths() {
+        let root = Path::new("/r/repo");
+        assert_eq!(repo_relative(root, root, "/r/repo/src/a.ts").as_deref(), Some("src/a.ts"));
+        assert_eq!(repo_relative(root, &root.join("src"), "a.ts").as_deref(), Some("src/a.ts"));
+        assert_eq!(repo_relative(root, &root.join("src"), "../.env").as_deref(), Some(".env"));
+        assert_eq!(repo_relative(root, root, "./x/./y/../z").as_deref(), Some("x/z"));
+        assert_eq!(repo_relative(root, root, "/etc/passwd"), None);
+        assert_eq!(repo_relative(root, root, "../other/x"), None);
+        assert_eq!(repo_relative(root, root, "/r/repo"), None);
+        assert_eq!(repo_relative(root, root, ""), None);
+    }
+
+    #[test]
+    fn repo_id_is_16_hex_and_stable() {
+        let id = repo_id(Path::new("/definitely/not/here"));
+        assert_eq!(id.len(), 16);
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(id, repo_id(Path::new("/definitely/not/here")));
+        assert_ne!(id, repo_id(Path::new("/definitely/not/there")));
+    }
+
+    #[test]
+    fn root_is_found_from_a_subdirectory() {
+        let dir = crate::testutil::temp_dir("paths-root");
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        assert_eq!(repo_root(&dir.join("a/b")).as_deref(), Some(dir.as_path()));
+        assert_eq!(repo_root(&dir).as_deref(), Some(dir.as_path()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ephemeral_binary_detection() {
+        assert!(is_ephemeral_binary(Path::new("/home/u/ratchet/target/debug/ratchet")));
+        assert!(is_ephemeral_binary(Path::new("/home/u/ratchet/target/release/ratchet")));
+        assert!(is_ephemeral_binary(Path::new("target/debug/ratchet")));
+        assert!(is_ephemeral_binary(Path::new("/tmp/ratchet")));
+        assert!(is_ephemeral_binary(Path::new("/var/tmp/ratchet")));
+        assert!(!is_ephemeral_binary(Path::new("/opt/homebrew/bin/ratchet")));
+        assert!(!is_ephemeral_binary(Path::new("/home/u/.cargo/bin/ratchet")));
+        assert!(!is_ephemeral_binary(Path::new("/home/u/.local/bin/ratchet")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_hook_binary_preserves_stable_path_symlink() {
+        let dir = crate::testutil::temp_dir("paths-symlink");
+        let cellar = dir.join("Cellar/ratchet/0.1.0/bin");
+        let stable_bin_dir = dir.join("homebrew/bin");
+        std::fs::create_dir_all(&cellar).unwrap();
+        std::fs::create_dir_all(&stable_bin_dir).unwrap();
+        let real_bin = cellar.join("ratchet");
+        std::fs::write(&real_bin, b"#!/bin/sh\n").unwrap();
+        let symlink_bin = stable_bin_dir.join("ratchet");
+        std::os::unix::fs::symlink(&real_bin, &symlink_bin).unwrap();
+
+        let path_env = std::env::join_paths([&stable_bin_dir]).unwrap();
+        // Even when `exe` is already the resolved Cellar target (as `/proc/self/exe`
+        // returns on Linux), matching `ratchet` on PATH returns the un-canonicalized symlink.
+        assert_eq!(resolve_hook_binary(&real_bin, Some(&path_env), None), symlink_bin);
+
+        // Without PATH match, an absolute symlink in argv[0] is preserved.
+        assert_eq!(resolve_hook_binary(&real_bin, None, Some(symlink_bin.as_os_str())), symlink_bin);
+
+        // Without PATH or argv[0] match, exe itself is returned un-canonicalized.
+        assert_eq!(resolve_hook_binary(&symlink_bin, None, None), symlink_bin);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

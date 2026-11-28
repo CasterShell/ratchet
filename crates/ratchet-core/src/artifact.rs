@@ -1,0 +1,587 @@
+//! Artifact rules: line patterns and diff predicates over changed lines.
+//! OWNER B. Pure: the change set is provided by `ratchet-io`.
+
+use std::collections::BTreeMap;
+
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use regex::Regex;
+
+use crate::render::{render_template, sanitize, truncate_bytes};
+use crate::types::{
+    sort_findings, ArtifactCheck, ChangeSet, DiffCheck, DiffFixture, FileChange, FileStatus, Finding, Kind,
+    Level, Plan, Rule, Scope,
+};
+
+/// Longest `Finding::observed` text of a line finding.
+const MAX_OBSERVED_BYTES: usize = 160;
+
+/// Compiles globs with `literal_separator(true)`; invalid globs are dropped
+/// (they match nothing).
+pub(crate) fn compile_globs(globs: &[String]) -> GlobSet {
+    let mut builder = GlobSetBuilder::new();
+    for glob in globs {
+        if let Ok(g) = GlobBuilder::new(glob).literal_separator(true).build() {
+            builder.add(g);
+        }
+    }
+    builder.build().unwrap_or_else(|_| GlobSet::empty())
+}
+
+fn normalise(path: &str) -> &str {
+    path.strip_prefix("./").unwrap_or(path)
+}
+
+/// A compiled `Scope`.
+pub(crate) struct ScopeMatcher {
+    /// `None` when `paths` is empty: every path is included.
+    include: Option<GlobSet>,
+    exclude: GlobSet,
+}
+
+impl ScopeMatcher {
+    pub(crate) fn new(paths: &[String], exclude: &[String]) -> ScopeMatcher {
+        ScopeMatcher {
+            include: if paths.is_empty() { None } else { Some(compile_globs(paths)) },
+            exclude: compile_globs(exclude),
+        }
+    }
+
+    pub(crate) fn matches(&self, path: &str) -> bool {
+        let path = normalise(path);
+        self.include.as_ref().is_none_or(|set| set.is_match(path)) && !self.exclude.is_match(path)
+    }
+}
+
+/// True when the repo-relative `path` is inside `scope`: matches any
+/// `paths` glob (or `paths` is empty) and no `exclude` glob. Globs use
+/// globset with `literal_separator(true)`; an invalid glob matches nothing.
+pub fn scope_matches(scope: &Scope, path: &str) -> bool {
+    ScopeMatcher::new(&scope.paths, &scope.exclude).matches(path)
+}
+
+/// True when `path` matches any of `globs` (same glob semantics as
+/// `scope_matches`; an empty list matches nothing).
+pub fn any_glob_matches(globs: &[String], path: &str) -> bool {
+    !globs.is_empty() && compile_globs(globs).is_match(normalise(path))
+}
+
+/// True when `line` is a pure comment line (`//`, `/*`, `*`, or `#` —
+/// excluding Rust attributes `#[` / `#![`).
+pub fn is_comment_line(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("//")
+        || t.starts_with("/*")
+        || t == "*"
+        || t.starts_with("* ")
+        || t.starts_with("*\t")
+        || t.starts_with("*/")
+        || (t.starts_with('#') && !t.starts_with("#[") && !t.starts_with("#!["))
+}
+
+/// True when a line-check regex targets comment syntax or comment-resident
+/// directives (suppressions, TODO/FIXME markers, pragmas). When false, pure
+/// comment lines are skipped so code-symbol rules do not fire on doc comments.
+pub fn pattern_targets_comments(pattern: &str) -> bool {
+    let lower = pattern.to_ascii_lowercase();
+    [
+        "ts-ignore",
+        "ts-expect-error",
+        "ts-nocheck",
+        "eslint-disable",
+        "biome-ignore",
+        "prettier-ignore",
+        "noqa",
+        "type:",
+        "ignore",
+        "nolint",
+        "allow",
+        "todo",
+        "fixme",
+        "hack",
+        "xxx",
+        "pragma",
+        "pylint",
+        "mypy",
+        "rubocop",
+        "shellcheck",
+        "clippy",
+        "suppress",
+        "comment",
+        "//",
+        "/*",
+        "#",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// True when the artifact LINE rule's pattern matches `text` (one line or a
+/// multi-line snippet tested line by line). False for other rules or an
+/// invalid regex. Pure comment lines are skipped unless the rule's pattern
+/// targets comment syntax/directives. Used by `ratchet test` for `valid` /
+/// `invalid` snippets.
+pub fn line_rule_matches(rule: &Rule, text: &str) -> bool {
+    let Some(ArtifactCheck::Line(check)) = rule.artifact() else { return false };
+    let Ok(re) = Regex::new(&check.pattern) else { return false };
+    let skip_comments = !pattern_targets_comments(&check.pattern);
+    text.lines().any(|line| {
+        let line = line.trim_end_matches('\r');
+        (!skip_comments || !is_comment_line(line)) && re.is_match(line)
+    })
+}
+
+/// The paths of one changed file that violate a diff predicate.
+fn diff_hits<'a>(check: &DiffCheck, scope: &ScopeMatcher, file: &'a FileChange) -> Vec<&'a str> {
+    let mut hits = Vec::new();
+    if check.modified_or_deleted {
+        match file.status {
+            FileStatus::Modified | FileStatus::Deleted => {
+                if scope.matches(&file.path) {
+                    hits.push(file.path.as_str());
+                }
+            }
+            FileStatus::Renamed => {
+                if let Some(old) = file.old_path.as_deref().filter(|old| scope.matches(old)) {
+                    hits.push(old);
+                }
+            }
+            FileStatus::Added | FileStatus::Untracked => {}
+        }
+    }
+    if check.added
+        && matches!(file.status, FileStatus::Added | FileStatus::Untracked | FileStatus::Renamed)
+        && scope.matches(&file.path)
+        && !hits.contains(&file.path.as_str())
+    {
+        hits.push(file.path.as_str());
+    }
+    hits
+}
+
+/// True when the artifact DIFF rule reports a finding for the fixture (so
+/// `Expect::Fail` is expected). Paths in `modified`/`deleted` exist at base;
+/// `added` are new files. Used by `ratchet test`.
+pub fn diff_rule_fails(rule: &Rule, fixture: &DiffFixture) -> bool {
+    let Some(ArtifactCheck::Diff(check)) = rule.artifact() else { return false };
+    let scope = ScopeMatcher::new(&rule.scope.paths, &rule.scope.exclude);
+    let file = |path: &String, status: FileStatus| FileChange {
+        path: path.clone(),
+        status,
+        old_path: None,
+        lines: Vec::new(),
+        change_hash: String::new(),
+        pre_session: false,
+        binary: false,
+    };
+    fixture
+        .modified
+        .iter()
+        .map(|p| file(p, FileStatus::Modified))
+        .chain(fixture.deleted.iter().map(|p| file(p, FileStatus::Deleted)))
+        .chain(fixture.added.iter().map(|p| file(p, FileStatus::Added)))
+        .any(|f| !diff_hits(check, &scope, &f).is_empty())
+}
+
+fn finding(rule: &Rule, path: &str, line: Option<u32>, observed: Option<String>, pre_session: bool) -> Finding {
+    let mut vars: BTreeMap<&str, String> = BTreeMap::new();
+    vars.insert("file", path.to_owned());
+    if let Some(n) = line {
+        vars.insert("line", n.to_string());
+    }
+    Finding {
+        rule_id: rule.id.clone(),
+        kind: Kind::Artifact,
+        level: if pre_session { rule.level.min(Level::Warn) } else { rule.level },
+        message: render_template(&rule.message, &vars),
+        fix: rule.fix.as_deref().map(|fix| render_template(fix, &vars)),
+        source: rule.from.source.clone(),
+        source_line: rule.from.line,
+        quote: rule.from.quote.clone(),
+        path: Some(path.to_owned()),
+        line,
+        observed,
+        heuristic: pre_session,
+    }
+}
+
+enum CompiledCheck {
+    Line { re: Regex, skip_comments: bool },
+    Diff(DiffCheck),
+}
+
+struct CompiledArtifactRule {
+    rule: Rule,
+    scope: ScopeMatcher,
+    check: CompiledCheck,
+}
+
+/// Precompiled artifact rules (line regexes, diff checks, and scope `GlobSet`s)
+/// ready for repeated evaluation across many commits without recompiling.
+pub struct CompiledArtifactSet {
+    rules: Vec<CompiledArtifactRule>,
+}
+
+impl CompiledArtifactSet {
+    /// Compiles every supported artifact rule in `plan` once.
+    pub fn new(plan: &Plan) -> CompiledArtifactSet {
+        let mut rules = Vec::new();
+        for rule in plan.rules_of(Kind::Artifact) {
+            let scope = ScopeMatcher::new(&rule.scope.paths, &rule.scope.exclude);
+            match rule.artifact() {
+                Some(ArtifactCheck::Line(check)) => {
+                    let Ok(re) = Regex::new(&check.pattern) else { continue };
+                    let skip_comments = !pattern_targets_comments(&check.pattern);
+                    rules.push(CompiledArtifactRule {
+                        rule: rule.clone(),
+                        scope,
+                        check: CompiledCheck::Line { re, skip_comments },
+                    });
+                }
+                Some(ArtifactCheck::Diff(check)) => {
+                    rules.push(CompiledArtifactRule {
+                        rule: rule.clone(),
+                        scope,
+                        check: CompiledCheck::Diff(check.clone()),
+                    });
+                }
+                Some(ArtifactCheck::Unsupported { .. }) | None => {}
+            }
+        }
+        CompiledArtifactSet { rules }
+    }
+
+    /// True when no supported artifact rules were compiled.
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// Evaluates all precompiled artifact rules against `files`.
+    /// Produces the same sorted findings as [`evaluate_artifacts`].
+    pub fn evaluate_files(&self, files: &[FileChange]) -> Vec<Finding> {
+        let mut out = Vec::new();
+        if files.is_empty() || self.rules.is_empty() {
+            return out;
+        }
+        for entry in &self.rules {
+            match &entry.check {
+                CompiledCheck::Line { re, skip_comments } => {
+                    for file in files {
+                        if file.binary || file.status == FileStatus::Deleted || !entry.scope.matches(&file.path) {
+                            continue;
+                        }
+                        for line in file
+                            .lines
+                            .iter()
+                            .filter(|l| (!*skip_comments || !is_comment_line(&l.text)) && re.is_match(&l.text))
+                        {
+                            let observed = truncate_bytes(&sanitize(&line.text), MAX_OBSERVED_BYTES);
+                            out.push(finding(&entry.rule, &file.path, Some(line.line), Some(observed), file.pre_session));
+                        }
+                    }
+                }
+                CompiledCheck::Diff(check) => {
+                    for file in files {
+                        for path in diff_hits(check, &entry.scope, file) {
+                            let observed = Some(file.status.as_str().to_owned());
+                            out.push(finding(&entry.rule, path, None, observed, file.pre_session));
+                        }
+                    }
+                }
+            }
+        }
+        sort_findings(&mut out);
+        out
+    }
+
+    /// Convenience wrapper around [`Self::evaluate_files`] for a [`ChangeSet`].
+    pub fn evaluate_changes(&self, changes: &ChangeSet) -> Vec<Finding> {
+        self.evaluate_files(&changes.files)
+    }
+}
+
+/// Evaluates every supported artifact rule (line and diff, all levels)
+/// over the changed files.
+///
+/// - line: one finding per matching changed line of an in-scope, non-binary,
+///   non-deleted file (`path`, `line`, `observed` = the line text, truncated);
+///   pure comment lines are skipped unless the rule's pattern targets comment
+///   syntax/directives;
+/// - diff: one finding per in-scope file violating the predicate (see
+///   `DiffCheck`); a rename counts as deleting `old_path`;
+/// - a finding in a `pre_session` file is capped at `warn` and marked
+///   `heuristic`;
+/// - `{{file}}` and `{{line}}` are filled in `message` and `fix`;
+/// - unsupported check types and rules that fail to compile are skipped.
+///
+/// Sorted with `sort_findings`.
+pub fn evaluate_artifacts(plan: &Plan, changes: &ChangeSet) -> Vec<Finding> {
+    let mut out = Vec::new();
+    if changes.files.is_empty() {
+        return out;
+    }
+    for rule in plan.rules_of(Kind::Artifact) {
+        let scope = ScopeMatcher::new(&rule.scope.paths, &rule.scope.exclude);
+        match rule.artifact() {
+            Some(ArtifactCheck::Line(check)) => {
+                let Ok(re) = Regex::new(&check.pattern) else { continue };
+                let skip_comments = !pattern_targets_comments(&check.pattern);
+                for file in &changes.files {
+                    if file.binary || file.status == FileStatus::Deleted || !scope.matches(&file.path) {
+                        continue;
+                    }
+                    for line in file
+                        .lines
+                        .iter()
+                        .filter(|l| (!skip_comments || !is_comment_line(&l.text)) && re.is_match(&l.text))
+                    {
+                        let observed = truncate_bytes(&sanitize(&line.text), MAX_OBSERVED_BYTES);
+                        out.push(finding(rule, &file.path, Some(line.line), Some(observed), file.pre_session));
+                    }
+                }
+            }
+            Some(ArtifactCheck::Diff(check)) => {
+                for file in &changes.files {
+                    for path in diff_hits(check, &scope, file) {
+                        let observed = Some(file.status.as_str().to_owned());
+                        out.push(finding(rule, path, None, observed, file.pre_session));
+                    }
+                }
+            }
+            Some(ArtifactCheck::Unsupported { .. }) | None => {}
+        }
+    }
+    sort_findings(&mut out);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{ChangedLine, Expect, Fixtures, LineCheck, Provenance, RuleSpec};
+
+    fn rule(id: &str, level: Level, paths: &[&str], exclude: &[&str], check: ArtifactCheck) -> Rule {
+        Rule {
+            id: id.into(),
+            kind: Kind::Artifact,
+            level,
+            from: Provenance { source: "SKILL.md".into(), quote: "q".into(), line: Some(3) },
+            scope: Scope {
+                paths: paths.iter().map(|s| s.to_string()).collect(),
+                exclude: exclude.iter().map(|s| s.to_string()).collect(),
+            },
+            message: "{{file}}:{{line}} is wrong.".into(),
+            fix: Some("fix {{file}}".into()),
+            spec: RuleSpec::Artifact(check),
+            tests: Fixtures::None,
+            demote_reason: None,
+            max_level: None,
+        }
+    }
+
+    fn line_rule(id: &str, level: Level, paths: &[&str], pattern: &str) -> Rule {
+        rule(id, level, paths, &[], ArtifactCheck::Line(LineCheck { pattern: pattern.into() }))
+    }
+
+    fn file(path: &str, status: FileStatus, lines: &[(u32, &str)]) -> FileChange {
+        FileChange {
+            path: path.into(),
+            status,
+            old_path: None,
+            lines: lines.iter().map(|(n, t)| ChangedLine { line: *n, text: t.to_string() }).collect(),
+            change_hash: "h".into(),
+            pre_session: false,
+            binary: false,
+        }
+    }
+
+    fn plan(rules: Vec<Rule>) -> Plan {
+        Plan { version: 1, rules, source_hash: String::new() }
+    }
+
+    #[test]
+    fn scope_globs() {
+        let scope = Scope { paths: vec!["services/**/src/**/*.ts".into()], exclude: vec!["**/*.test.ts".into()] };
+        assert!(scope_matches(&scope, "services/billing/src/invoice.ts"));
+        assert!(scope_matches(&scope, "./services/billing/src/deep/invoice.ts"));
+        assert!(!scope_matches(&scope, "services/billing/src/invoice.test.ts"));
+        assert!(!scope_matches(&scope, "web/src/a.ts"));
+        assert!(scope_matches(&Scope::default(), "anything/at/all"));
+        // `*` never crosses `/`.
+        let one = Scope { paths: vec!["services/*/migrations/*.sql".into()], exclude: vec![] };
+        assert!(scope_matches(&one, "services/api/migrations/0007_users.sql"));
+        assert!(!scope_matches(&one, "services/api/x/migrations/0007_users.sql"));
+        // An invalid glob matches nothing.
+        let bad = Scope { paths: vec!["a/[".into()], exclude: vec![] };
+        assert!(!scope_matches(&bad, "a/["));
+        assert!(any_glob_matches(&["**/*.{ts,tsx}".into()], "a/b.tsx"));
+        assert!(any_glob_matches(&["**/*.{ts,tsx}".into()], "b.ts"));
+        assert!(!any_glob_matches(&[], "b.ts"));
+    }
+
+    #[test]
+    fn line_rule_snippets() {
+        let r = line_rule("no-mock", Level::Warn, &[], r"\b(vi|jest)\.mock\(");
+        assert!(line_rule_matches(&r, "vi.mock('./db')"));
+        assert!(line_rule_matches(&r, "const a = 1;\n  jest.mock('x')\r\n"));
+        assert!(!line_rule_matches(&r, "const db = new FakeDb()"));
+        let broken = line_rule("broken", Level::Warn, &[], "(");
+        assert!(!line_rule_matches(&broken, "("));
+    }
+
+    #[test]
+    fn line_findings_are_scoped_sorted_and_rendered() {
+        let p = plan(vec![
+            line_rule("b-rule", Level::Warn, &["src/**/*.ts"], "TODO"),
+            line_rule("a-rule", Level::Enforce, &["src/**/*.ts"], "console\\.log"),
+        ]);
+        let mut binary = file("src/c.ts", FileStatus::Modified, &[(1, "TODO")]);
+        binary.binary = true;
+        let changes = ChangeSet {
+            base: "b".into(),
+            head: "h".into(),
+            files: vec![
+                file("src/b.ts", FileStatus::Modified, &[(9, "console.log(1) // TODO"), (2, "console.log(2)")]),
+                file("src/a.ts", FileStatus::Untracked, &[(1, "// TODO later")]),
+                file("docs/a.ts", FileStatus::Modified, &[(1, "TODO console.log")]),
+                file("src/gone.ts", FileStatus::Deleted, &[(1, "TODO")]),
+                binary,
+            ],
+        };
+        let found = evaluate_artifacts(&p, &changes);
+        let keys: Vec<(&str, &str, u32)> =
+            found.iter().map(|f| (f.rule_id.as_str(), f.path.as_deref().unwrap(), f.line.unwrap())).collect();
+        assert_eq!(
+            keys,
+            vec![("a-rule", "src/b.ts", 2), ("a-rule", "src/b.ts", 9), ("b-rule", "src/a.ts", 1), ("b-rule", "src/b.ts", 9)]
+        );
+        assert_eq!(found[0].message, "src/b.ts:2 is wrong.");
+        assert_eq!(found[0].fix.as_deref(), Some("fix src/b.ts"));
+        assert_eq!(found[0].observed.as_deref(), Some("console.log(2)"));
+        assert_eq!((found[0].source.as_str(), found[0].source_line), ("SKILL.md", Some(3)));
+        assert_eq!(evaluate_artifacts(&p, &changes), found);
+    }
+
+    #[test]
+    fn pre_session_files_are_capped_at_warn() {
+        let p = plan(vec![line_rule("r", Level::Enforce, &[], "x")]);
+        let mut old = file("a.ts", FileStatus::Modified, &[(1, "x")]);
+        old.pre_session = true;
+        let found = evaluate_artifacts(&p, &ChangeSet { files: vec![old], ..ChangeSet::default() });
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].level, Level::Warn);
+        assert!(found[0].heuristic);
+    }
+
+    #[test]
+    fn diff_rules() {
+        let append_only = rule(
+            "migrations-append-only",
+            Level::Enforce,
+            &["services/*/migrations/*.sql"],
+            &[],
+            ArtifactCheck::Diff(DiffCheck { modified_or_deleted: true, added: false, existed_at: None }),
+        );
+        let one_lockfile = rule(
+            "one-lockfile",
+            Level::Enforce,
+            &["**/package-lock.json", "**/yarn.lock"],
+            &[],
+            ArtifactCheck::Diff(DiffCheck { modified_or_deleted: false, added: true, existed_at: None }),
+        );
+        let mut renamed = file("services/api/migrations/0009_new.sql", FileStatus::Renamed, &[]);
+        renamed.old_path = Some("services/api/migrations/0003_old.sql".into());
+        let changes = ChangeSet {
+            base: "b".into(),
+            head: "h".into(),
+            files: vec![
+                file("package-lock.json", FileStatus::Untracked, &[(1, "{}")]),
+                file("services/api/migrations/0007_users.sql", FileStatus::Modified, &[(1, "x")]),
+                file("services/api/migrations/0008_add_email.sql", FileStatus::Added, &[(1, "x")]),
+                renamed,
+                file("web/yarn.lock", FileStatus::Modified, &[(1, "x")]),
+            ],
+        };
+        let found = evaluate_artifacts(&plan(vec![append_only.clone(), one_lockfile.clone()]), &changes);
+        let keys: Vec<(&str, &str)> = found.iter().map(|f| (f.rule_id.as_str(), f.path.as_deref().unwrap())).collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("migrations-append-only", "services/api/migrations/0003_old.sql"),
+                ("migrations-append-only", "services/api/migrations/0007_users.sql"),
+                ("one-lockfile", "package-lock.json"),
+            ]
+        );
+        assert_eq!(found[1].message, "services/api/migrations/0007_users.sql:{{line}} is wrong.");
+
+        let fixture = |modified: &[&str], deleted: &[&str], added: &[&str]| DiffFixture {
+            base: modified.iter().chain(deleted).map(|s| s.to_string()).collect(),
+            modified: modified.iter().map(|s| s.to_string()).collect(),
+            deleted: deleted.iter().map(|s| s.to_string()).collect(),
+            added: added.iter().map(|s| s.to_string()).collect(),
+            expect: Expect::Pass,
+        };
+        assert!(diff_rule_fails(&append_only, &fixture(&["services/api/migrations/0007_users.sql"], &[], &[])));
+        assert!(diff_rule_fails(&append_only, &fixture(&[], &["services/api/migrations/0007_users.sql"], &[])));
+        assert!(!diff_rule_fails(&append_only, &fixture(&[], &[], &["services/api/migrations/0008_add_email.sql"])));
+        assert!(!diff_rule_fails(&append_only, &fixture(&["README.md"], &[], &[])));
+        assert!(diff_rule_fails(&one_lockfile, &fixture(&[], &[], &["yarn.lock"])));
+        assert!(!diff_rule_fails(&one_lockfile, &fixture(&["yarn.lock"], &[], &[])));
+    }
+
+    #[test]
+    fn unsupported_rules_are_skipped() {
+        let r = rule("ast", Level::Enforce, &[], &[], ArtifactCheck::Unsupported { check_type: "ast".into() });
+        let changes = ChangeSet { files: vec![file("a.ts", FileStatus::Modified, &[(1, "x")])], ..ChangeSet::default() };
+        assert!(evaluate_artifacts(&plan(vec![r]), &changes).is_empty());
+    }
+
+    #[test]
+    fn comment_lines_skipped_for_symbol_rules_but_matched_for_suppressions() {
+        assert!(is_comment_line("  // hello"));
+        assert!(is_comment_line("/* block */"));
+        assert!(is_comment_line(" * `JSON.parse` is used deliberately"));
+        assert!(is_comment_line("# python comment"));
+        assert!(!is_comment_line("#[allow(dead_code)]"));
+        assert!(!is_comment_line("#![allow(unused)]"));
+        assert!(!is_comment_line("const x = JSON.parse(raw); // trailing"));
+
+        let no_json = line_rule("no-json-parse", Level::Warn, &["**/*.ts"], r"\bJSON\.parse\b");
+        let no_ts = line_rule("no-ts-ignore", Level::Enforce, &["**/*.ts"], r"@ts-ignore|eslint-disable");
+        let no_py = line_rule("no-noqa", Level::Warn, &["**/*.py"], r"#\s*(noqa|type:\s*ignore)");
+        let no_allow = line_rule("no-allow", Level::Warn, &["**/*.rs"], r"#!?\[allow\(");
+
+        assert!(!line_rule_matches(&no_json, " * `JSON.parse` is used deliberately"));
+        assert!(!line_rule_matches(&no_json, "// Do not use JSON.parse"));
+        assert!(line_rule_matches(&no_json, "const x = JSON.parse(raw);"));
+
+        assert!(line_rule_matches(&no_ts, "// @ts-ignore"));
+        assert!(line_rule_matches(&no_ts, "/* eslint-disable-next-line */"));
+        assert!(line_rule_matches(&no_py, "# type: ignore"));
+        assert!(line_rule_matches(&no_py, "# noqa: E501"));
+        assert!(line_rule_matches(&no_allow, "#[allow(dead_code)]"));
+
+        let p = plan(vec![no_json, no_ts]);
+        let changes = ChangeSet {
+            files: vec![file(
+                "src/a.ts",
+                FileStatus::Modified,
+                &[
+                    (1, " * `JSON.parse` is mentioned in doc"),
+                    (2, "// @ts-ignore"),
+                    (3, "const v = JSON.parse(s);"),
+                ],
+            )],
+            ..ChangeSet::default()
+        };
+        let found = evaluate_artifacts(&p, &changes);
+        let keys: Vec<(&str, u32)> = found.iter().map(|f| (f.rule_id.as_str(), f.line.unwrap())).collect();
+        assert_eq!(keys, vec![("no-ts-ignore", 2), ("no-json-parse", 3)]);
+
+        // CompiledArtifactSet matches evaluate_artifacts identically.
+        let compiled = CompiledArtifactSet::new(&p);
+        assert!(!compiled.is_empty());
+        assert_eq!(compiled.evaluate_files(&changes.files), found);
+        assert_eq!(compiled.evaluate_changes(&changes), found);
+        assert!(CompiledArtifactSet::new(&plan(vec![])).is_empty());
+    }
+}

@@ -1,0 +1,71 @@
+ratchet: 1
+checks:
+  # ACTION: checked before the call runs
+  - id: pnpm-only
+    kind: action
+    from: { source: .claude/skills/ts-service/SKILL.md, quote: "Never run npm, npx or yarn." }
+    level: enforce
+    match: { program: [npm, npx, yarn] }      # basename of each simple command; sh -c and known launchers unwrapped
+    message: "This repo is a pnpm workspace; {{program}} writes a second lockfile."
+    suggest: { npm: "pnpm {{args}}", npx: "pnpm dlx {{args}}", yarn: "pnpm {{args}}" }
+    tests:
+      match:    ["npm i zod", "cd services/api && npx tsc", "sh -c 'yarn test'"]
+      no_match: ["pnpm i zod", "echo npm is not used"]
+
+  # ARTIFACT, diff predicate
+  - id: migrations-append-only
+    kind: artifact
+    from: { source: .claude/skills/ts-service/SKILL.md, quote: "Never edit a migration that exists at HEAD" }
+    level: enforce
+    scope: { paths: ["services/*/migrations/*.sql"] }
+    check: { diff: { modified_or_deleted: true, existed_at: base } }
+    message: "{{file}} has shipped. Restore it and add a new numbered migration instead."
+    tests:
+      - { base: [services/api/migrations/0007_users.sql], modified: [services/api/migrations/0007_users.sql], expect: fail }
+      - { added: [services/api/migrations/0008_add_email.sql], expect: pass }
+
+  # ARTIFACT, syntax-tree pattern: ignores comments and strings
+  - id: inject-clock
+    kind: artifact
+    from: { source: .claude/skills/ts-service/SKILL.md, quote: "Domain code must never read the system clock." }
+    level: enforce
+    scope: { paths: ["services/**/src/**/*.ts"], exclude: ["**/*.test.ts"] }
+    check: { ast: { language: typescript, rule: { any: [{ pattern: "Date.now()" }, { pattern: "new Date()" }] } } }
+    message: "{{file}}:{{line}} reads the system clock. Take `clock: Clock` from @app/core/clock and call `clock.now()`."
+    tests:
+      invalid: ["const t = Date.now();", "const d = new Date();"]
+      valid:   ["const t = this.clock.now();", "// Date.now() is banned"]
+
+  # ARTIFACT, line pattern
+  - id: no-module-mocking
+    kind: artifact
+    from: { source: .claude/skills/ts-service/SKILL.md, quote: "Don't use vi.mock or jest.mock." }
+    level: warn
+    scope: { paths: ["services/**/*.test.ts"] }
+    check: { line: { pattern: "\\b(vi|jest)\\.mock\\(" } }
+    message: "{{file}}:{{line}} uses a module mock. Pass a fake through the constructor instead."
+    tests: { invalid: ["vi.mock('./db')"], valid: ["const db = new FakeDb()"] }
+
+  # ARTIFACT, command-backed: the project's own linter, on changed files
+  - id: oxlint
+    kind: artifact
+    from: { source: .oxlintrc.json, quote: "(imported linter config)" }
+    level: shadow
+    scope: { paths: ["**/*.{ts,tsx}"] }
+    check: { command: { tool: oxlint, args: ["--format=json", "--", "{{files}}"], parse: oxlint-json } }
+    ci: run                                   # or `external` when the repo's own lint job covers it
+
+  # FRESHNESS: tests passed after the last in-scope change
+  - id: tests-fresh
+    kind: freshness
+    from: { source: .claude/skills/ts-service/SKILL.md, quote: "After your last change, `pnpm test` must pass." }
+    level: warn
+    when: { changed: ["services/**/*.ts"] }
+    require: { commands: ["pnpm test"], accept_scoped: false }   # the detected test-command family
+    message: "services/ changed after the last passing `pnpm test` ({{stale_files}}). Run `pnpm test`, fix failures, then finish."
+    tests:
+      - { trace: [{ edit: services/api/src/a.ts }, { run: "pnpm test", exit: 0 }, { stop: {} }], expect: pass }
+      - { trace: [{ run: "pnpm test", exit: 0 }, { edit: services/api/src/a.ts }, { stop: {} }], expect: fail }
+      - { trace: [{ edit: services/api/src/a.ts }, { run: "pnpm test || true", exit: 0 }, { stop: {} }], expect: fail }
+
+# Left as prose (no check): "Name classes after the domain" -> judgment rule, no observable signal.

@@ -1,0 +1,711 @@
+//! Message templates and renderers (plan section 10). OWNER B. Pure.
+//!
+//! Agent- and repo-controlled strings are data: control characters are
+//! replaced, backticks inside quoted commands are escaped, and every message
+//! is cut to its byte cap on a UTF-8 boundary.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::types::{Finding, DENY_MAX_BYTES, MAX_FINDINGS_PER_MESSAGE, STOP_MAX_BYTES};
+
+/// Longest rule id shown in a message (the parser rejects longer ids).
+const MAX_ID_BYTES: usize = 64;
+/// Longest `source:line` reference shown in a message.
+const MAX_REF_BYTES: usize = 60;
+/// Longest one-line user message part.
+const MAX_LINE_PART_BYTES: usize = 300;
+
+/// Fills `{{name}}` placeholders from `vars`. Unknown placeholders are left
+/// as written. Values are sanitised with `sanitize`.
+pub fn render_template(template: &str, vars: &BTreeMap<&str, String>) -> String {
+    let mut out = String::with_capacity(template.len() + 32);
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        match after.find("}}") {
+            Some(end) => {
+                match vars.get(after[..end].trim()) {
+                    Some(v) => out.push_str(&sanitize(v)),
+                    None => out.push_str(&rest[start..start + 2 + end + 2]),
+                }
+                rest = &after[end + 2..];
+            }
+            None => {
+                out.push_str(&rest[start..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Replaces control characters (including newlines) with spaces and trims.
+pub fn sanitize(s: &str) -> String {
+    let replaced: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    replaced.trim().to_owned()
+}
+
+/// Cuts `s` to at most `max` bytes on a char boundary, ending with `…` when
+/// something was removed.
+pub fn truncate_bytes(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_owned();
+    }
+    const ELLIPSIS: &str = "…";
+    let (keep, tail) = if max >= ELLIPSIS.len() { (max - ELLIPSIS.len(), ELLIPSIS) } else { (max, "") };
+    let mut end = keep;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + tail.len());
+    out.push_str(&s[..end]);
+    out.push_str(tail);
+    out
+}
+
+/// `source:line` with a long source path shortened to its file name (e.g.
+/// `SKILL.md:9`); just the source when the line is unknown.
+pub fn source_ref(source: &str, line: Option<u32>) -> String {
+    let clean = sanitize(source);
+    let short = if clean.len() > 24 {
+        clean.rsplit('/').find(|part| !part.is_empty()).unwrap_or(clean.as_str())
+    } else {
+        clean.as_str()
+    };
+    let short = truncate_bytes(short, MAX_REF_BYTES - 11);
+    match line {
+        Some(n) => format!("{short}:{n}"),
+        None => short,
+    }
+}
+
+/// Sanitises data that is shown between backticks.
+fn code(s: &str) -> String {
+    sanitize(s).replace('`', "\\`")
+}
+
+fn rule_id(id: &str) -> String {
+    truncate_bytes(&sanitize(id), MAX_ID_BYTES)
+}
+
+/// Splits a rendered message into its first sentence (with its terminator)
+/// and the rest. Sentence ends inside backticks or parentheses do not count.
+fn split_message(message: &str) -> (&str, &str) {
+    let mut in_code = false;
+    let mut depth = 0usize;
+    let mut chars = message.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '`' => in_code = !in_code,
+            '(' if !in_code => depth += 1,
+            ')' if !in_code => depth = depth.saturating_sub(1),
+            '.' | '!' | '?' if !in_code && depth == 0 => {
+                if let Some((j, ' ')) = chars.peek().copied() {
+                    let rest = message[j..].trim_start();
+                    if !rest.is_empty() {
+                        return (&message[..i + c.len_utf8()], rest);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (message, "")
+}
+
+/// `Take the clock` -> `take the clock`; acronyms and code are left alone.
+fn lower_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match (chars.next(), chars.next()) {
+        (Some(a), Some(b)) if a.is_ascii_uppercase() && (b.is_ascii_lowercase() || b == ' ') => {
+            let mut out = String::with_capacity(s.len());
+            out.push(a.to_ascii_lowercase());
+            out.push_str(&s[1..]);
+            out
+        }
+        _ => s.to_owned(),
+    }
+}
+
+/// Headline and fix of a finding: an explicit fix keeps the whole message as
+/// the headline; otherwise the message's first sentence is the headline and
+/// the rest is the fix.
+fn headline_and_fix(finding: &Finding) -> (String, Option<String>) {
+    let message = sanitize(&finding.message);
+    match finding.fix.as_deref().map(sanitize).filter(|f| !f.is_empty()) {
+        Some(fix) => (message, Some(fix)),
+        None => {
+            let (head, rest) = split_message(&message);
+            let fix = if rest.is_empty() { None } else { Some(lower_first(rest)) };
+            (head.to_owned(), fix)
+        }
+    }
+}
+
+/// Shares `budget` bytes between parts of the given lengths: short parts
+/// keep their length, the long ones split what is left evenly.
+fn water_fill(lens: &[usize], budget: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..lens.len()).collect();
+    order.sort_by_key(|&i| (lens[i], i));
+    let mut out = vec![0; lens.len()];
+    let mut remaining = budget;
+    for (n, &i) in order.iter().enumerate() {
+        let share = remaining / (lens.len() - n);
+        out[i] = lens[i].min(share);
+        remaining -= out[i];
+    }
+    out
+}
+
+/// Truncates each part so that together they fit `budget` bytes.
+fn fit(parts: &mut [String], budget: usize) {
+    let lens: Vec<usize> = parts.iter().map(String::len).collect();
+    for (part, max) in parts.iter_mut().zip(water_fill(&lens, budget)) {
+        if part.len() > max {
+            *part = truncate_bytes(part, max);
+        }
+    }
+}
+
+/// The deny reason for one action finding, at most `DENY_MAX_BYTES`:
+///
+/// ```text
+/// ratchet: blocked `npm install lodash`
+///   rule   pnpm-only — AGENTS.md:14 "Always use pnpm, never npm."
+///   fix    pnpm add lodash
+///   wrong? tell the user; they can run `ratchet wrong pnpm-only`. Do not run it yourself.
+/// ```
+///
+/// The `fix` line is omitted when the finding has no fix; the rule message
+/// then takes its place as `  why    <message>`.
+pub fn render_deny(finding: &Finding) -> String {
+    render_deny_with(finding, "")
+}
+
+/// Longest `also` line of a deny (the other forbidden commands of the call).
+const MAX_ALSO_BYTES: usize = 170;
+/// Longest command shown on the `also` line.
+const MAX_ALSO_COMMAND_BYTES: usize = 48;
+
+/// The deny reason for all `enforce` findings of one call, at most
+/// `DENY_MAX_BYTES`: `render_deny` of the first, plus one line naming the
+/// others so the agent does not find them one retry at a time:
+///
+/// ```text
+///   also   `git commit -n -m x` (no-verify); `git push -f` (no-force-push)
+/// ```
+///
+/// An empty slice gives an empty string.
+pub fn render_deny_all(findings: &[&Finding]) -> String {
+    let Some((first, rest)) = findings.split_first() else { return String::new() };
+    let mut also = String::new();
+    let mut listed = 0;
+    for f in rest {
+        let what = match (&f.observed, &f.path) {
+            (Some(o), _) => code(o),
+            (None, Some(p)) => code(p),
+            (None, None) => String::from("this call"),
+        };
+        let item = format!("`{}` ({})", truncate_bytes(&what, MAX_ALSO_COMMAND_BYTES), rule_id(&f.rule_id));
+        let sep = if also.is_empty() { 0 } else { 2 };
+        // Room is kept for "; and N more".
+        if also.len() + sep + item.len() > MAX_ALSO_BYTES - 16 {
+            break;
+        }
+        if sep > 0 {
+            also.push_str("; ");
+        }
+        also.push_str(&item);
+        listed += 1;
+    }
+    if listed < rest.len() {
+        if !also.is_empty() {
+            also.push_str("; ");
+        }
+        also.push_str(&format!("and {} more", rest.len() - listed));
+    }
+    render_deny_with(first, &also)
+}
+
+fn render_deny_with(finding: &Finding, also: &str) -> String {
+    let id = rule_id(&finding.rule_id);
+    let reference = source_ref(&finding.source, finding.source_line);
+    let (prefix, observed) = match (&finding.observed, &finding.path) {
+        (Some(o), _) => ("ratchet: blocked `", code(o)),
+        (None, Some(p)) => ("ratchet: blocked write to `", code(p)),
+        (None, None) => ("ratchet: blocked `", String::from("this call")),
+    };
+    let (label, third) = match finding.fix.as_deref().map(sanitize).filter(|f| !f.is_empty()) {
+        Some(fix) => ("fix   ", fix),
+        None => ("why   ", sanitize(&finding.message)),
+    };
+    let mut parts = [observed, sanitize(&finding.quote), third];
+
+    let build = |parts: &[String; 3]| {
+        let mut out = String::with_capacity(DENY_MAX_BYTES);
+        out.push_str(prefix);
+        out.push_str(&parts[0]);
+        out.push_str("`\n  rule   ");
+        out.push_str(&id);
+        out.push_str(" — ");
+        out.push_str(&reference);
+        if !parts[1].is_empty() {
+            out.push_str(" \"");
+            out.push_str(&parts[1]);
+            out.push('"');
+        }
+        if !parts[2].is_empty() {
+            out.push_str("\n  ");
+            out.push_str(label);
+            out.push(' ');
+            out.push_str(&parts[2]);
+        }
+        if !also.is_empty() {
+            out.push_str("\n  also   ");
+            out.push_str(also);
+        }
+        out.push_str("\n  wrong? tell the user; they can run `ratchet wrong ");
+        out.push_str(&id);
+        out.push_str("`. Do not run it yourself.");
+        out
+    };
+
+    let full = build(&parts);
+    if full.len() <= DENY_MAX_BYTES {
+        return full;
+    }
+    let variable: usize = parts.iter().map(String::len).sum();
+    let fixed = full.len() - variable;
+    fit(&mut parts, DENY_MAX_BYTES.saturating_sub(fixed));
+    truncate_bytes(&build(&parts), DENY_MAX_BYTES)
+}
+
+/// Longest path kept whole when a Stop entry has to be shortened.
+const MAX_PATH_BYTES: usize = 48;
+
+/// Shortens a path in the middle: the first directory and the file name are
+/// kept (`services/…/invoice.ts`). A file name that is itself too long keeps
+/// its end, where the extension is.
+fn shorten_path(path: &str, max: usize) -> String {
+    if path.len() <= max {
+        return path.to_owned();
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let first = path.split('/').next().unwrap_or("");
+    let keep_tail = |s: &str, max: usize| {
+        if s.len() <= max {
+            return s.to_owned();
+        }
+        let mut start = s.len() - max.saturating_sub(3).min(s.len());
+        while start < s.len() && !s.is_char_boundary(start) {
+            start += 1;
+        }
+        format!("…{}", &s[start..])
+    };
+    if name.len() + 5 >= max || first == name {
+        return keep_tail(name, max);
+    }
+    let head = truncate_bytes(first, max - name.len() - 5);
+    if head.is_empty() || head == "…" {
+        return format!("…/{name}");
+    }
+    format!("{}/…/{name}", head.trim_end_matches('…'))
+}
+
+/// One numbered entry of the Stop block, at most `budget` bytes, ending
+/// with a newline.
+fn render_stop_item(number: usize, finding: &Finding, budget: usize) -> String {
+    let id = rule_id(&finding.rule_id);
+    let reference = source_ref(&finding.source, finding.source_line);
+    let (headline, fix) = headline_and_fix(finding);
+    let mut parts = [headline, sanitize(&finding.quote), fix.unwrap_or_default()];
+
+    let build = |parts: &[String; 3]| {
+        let mut out = format!("{number}. [{id}] {}\n   {reference}", parts[0]);
+        if !parts[1].is_empty() {
+            out.push_str(" \"");
+            out.push_str(&parts[1]);
+            out.push('"');
+        }
+        if !parts[2].is_empty() {
+            out.push_str(" Fix: ");
+            out.push_str(&parts[2]);
+        }
+        out.push('\n');
+        out
+    };
+
+    let mut full = build(&parts);
+    if full.len() <= budget {
+        return full;
+    }
+    // Too long: first shorten the path in the middle, so the file name and
+    // the line number survive the cut.
+    if let Some(path) = finding.path.as_deref().map(sanitize).filter(|p| p.len() > MAX_PATH_BYTES) {
+        let short = shorten_path(&path, MAX_PATH_BYTES);
+        parts[0] = parts[0].replace(&path, &short);
+        parts[2] = parts[2].replace(&path, &short);
+        full = build(&parts);
+        if full.len() <= budget {
+            return full;
+        }
+    }
+    let variable: usize = parts.iter().map(String::len).sum();
+    let fixed = full.len() - variable;
+    fit(&mut parts, budget.saturating_sub(fixed));
+    let fitted = build(&parts);
+    if fitted.len() <= budget {
+        return fitted;
+    }
+    let mut cut = truncate_bytes(fitted.trim_end(), budget.saturating_sub(1));
+    cut.push('\n');
+    cut
+}
+
+/// The Stop block message for `enforce` findings (already in the total
+/// order), at most `STOP_MAX_BYTES` and `MAX_FINDINGS_PER_MESSAGE` findings,
+/// then `and N more`:
+///
+/// ```text
+/// ratchet: 2 issues to fix before you finish
+/// 1. [inject-clock] services/billing/src/invoice.ts:42 reads the system clock.
+///    SKILL.md:9 "Domain code must never read the system clock." Fix: take `clock: Clock` and call `clock.now()`.
+/// 2. [tests-fresh] services/ changed after the last passing `pnpm test` (services/billing/src/invoice.ts).
+///    SKILL.md:19 "After your last change, `pnpm test` must pass." Fix: run `pnpm test`, fix failures, then finish.
+/// wrong? tell the user; they can run `ratchet wrong <id>`. Do not run it yourself.
+/// ```
+///
+/// (`1 issue` in the singular; the ` Fix: ...` part is omitted without a fix.)
+///
+/// When there are more findings than fit, each rule is shown once before
+/// any rule is shown twice, so one rule with many lines cannot push the
+/// others into `and N more`.
+pub fn render_stop_block(findings: &[Finding]) -> String {
+    const FOOTER: &str = "wrong? tell the user; they can run `ratchet wrong <id>`. Do not run it yourself.";
+    let total = findings.len();
+    let shown = total.min(MAX_FINDINGS_PER_MESSAGE);
+    // Pick the entries: the first finding of each rule, then the rest, both
+    // in the given order; show them in the given order.
+    let mut picked: Vec<usize> = Vec::with_capacity(shown);
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for (i, f) in findings.iter().enumerate() {
+        if picked.len() < shown && seen.insert(f.rule_id.as_str()) {
+            picked.push(i);
+        }
+    }
+    for i in 0..total {
+        if picked.len() >= shown {
+            break;
+        }
+        if !picked.contains(&i) {
+            picked.push(i);
+        }
+    }
+    picked.sort_unstable();
+    let findings: Vec<&Finding> = picked.iter().map(|&i| &findings[i]).collect();
+    let mut out = format!(
+        "ratchet: {total} issue{} to fix before you finish\n",
+        if total == 1 { "" } else { "s" }
+    );
+    let more = if total > shown { format!("and {} more\n", total - shown) } else { String::new() };
+    let mut remaining = STOP_MAX_BYTES.saturating_sub(out.len() + more.len() + FOOTER.len());
+    for (i, finding) in findings.iter().enumerate() {
+        let item = render_stop_item(i + 1, finding, remaining / (shown - i));
+        remaining = remaining.saturating_sub(item.len());
+        out.push_str(&item);
+    }
+    out.push_str(&more);
+    out.push_str(FOOTER);
+    truncate_bytes(&out, STOP_MAX_BYTES)
+}
+
+/// One user-only warn line:
+/// `ratchet: [no-module-mocking] services/api/src/db.test.ts:12 uses a module mock (SKILL.md:13). Not blocking.`
+/// i.e. `ratchet: [<id>] <message> (<source_ref>). Not blocking.` The
+/// message is the first sentence of the rule message without its full stop.
+pub fn render_warn_line(finding: &Finding) -> String {
+    let message = sanitize(&finding.message);
+    let (head, _) = split_message(&message);
+    let head = truncate_bytes(head.trim_end_matches('.').trim_end(), MAX_LINE_PART_BYTES);
+    format!(
+        "ratchet: [{}] {} ({}). Not blocking.",
+        rule_id(&finding.rule_id),
+        head,
+        source_ref(&finding.source, finding.source_line)
+    )
+}
+
+/// `ratchet: <id> not verified (the agent asked a question). It is checked again at the next finish.`
+pub fn render_question_line(rule_id_text: &str) -> String {
+    format!(
+        "ratchet: {} not verified (the agent asked a question). It is checked again at the next finish.",
+        rule_id(rule_id_text)
+    )
+}
+
+/// User-only line when findings stay open but Stop does not block again:
+/// `ratchet: 2 issues still open (inject-clock, tests-fresh). Not blocking again; CI will check them.`
+pub fn render_still_open_line(findings: &[Finding]) -> String {
+    let ids: BTreeSet<String> = findings.iter().map(|f| rule_id(&f.rule_id)).collect();
+    let mut listed: Vec<String> = ids.iter().take(MAX_FINDINGS_PER_MESSAGE).cloned().collect();
+    if ids.len() > listed.len() {
+        listed.push(format!("and {} more", ids.len() - listed.len()));
+    }
+    let n = findings.len();
+    let (noun, pronoun) = if n == 1 { ("issue", "it") } else { ("issues", "them") };
+    format!(
+        "ratchet: {n} {noun} still open ({}). Not blocking again; CI will check {pronoun}.",
+        listed.join(", ")
+    )
+}
+
+/// `ratchet: <what> deferred to pre-push and CI (<reason>).`
+pub fn render_deferral_line(what: &str, reason: &str) -> String {
+    format!(
+        "ratchet: {} deferred to pre-push and CI ({}).",
+        truncate_bytes(&sanitize(what), MAX_LINE_PART_BYTES),
+        truncate_bytes(&sanitize(reason), MAX_LINE_PART_BYTES)
+    )
+}
+
+/// The once-per-session line for a `checks.yaml` that cannot be used, or
+/// has checks that cannot be read. `detail` is the first problem.
+///
+/// `ratchet: checks.yaml is invalid; no checks are running (<detail>). Run ratchet doctor.`
+/// `ratchet: 2 checks are invalid and not evaluated (<detail>). Run ratchet doctor.`
+pub fn render_config_line(skipped: Option<usize>, detail: &str) -> String {
+    let detail = truncate_bytes(&sanitize(detail), 200);
+    match skipped {
+        None => format!("ratchet: checks.yaml is invalid; no checks are running ({detail}). Run ratchet doctor."),
+        Some(1) => format!("ratchet: 1 check is invalid and not evaluated ({detail}). Run ratchet doctor."),
+        Some(n) => {
+            format!("ratchet: {n} checks are invalid and not evaluated ({detail}). Run ratchet doctor.")
+        }
+    }
+}
+
+/// The once-per-session label:
+/// `ratchet: 2 checks not evaluated; CI will run them. Run ratchet doctor.`
+/// (`1 check` in the singular.)
+pub fn render_label(not_evaluated: usize) -> String {
+    if not_evaluated == 1 {
+        String::from("ratchet: 1 check not evaluated; CI will run it. Run ratchet doctor.")
+    } else {
+        format!("ratchet: {not_evaluated} checks not evaluated; CI will run them. Run ratchet doctor.")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{Kind, Level};
+
+    fn finding(id: &str, message: &str) -> Finding {
+        Finding {
+            rule_id: id.into(),
+            kind: Kind::Artifact,
+            level: Level::Enforce,
+            message: message.into(),
+            fix: None,
+            source: ".claude/skills/ts-service/SKILL.md".into(),
+            source_line: Some(9),
+            quote: "Domain code must never read the system clock.".into(),
+            path: None,
+            line: None,
+            observed: None,
+            heuristic: false,
+        }
+    }
+
+    #[test]
+    fn template_fills_known_and_keeps_unknown() {
+        let mut vars = BTreeMap::new();
+        vars.insert("file", String::from("a.ts"));
+        vars.insert("args", String::from("i\nzod"));
+        assert_eq!(render_template("{{file}}:{{line}} {{ args }} {{", &vars), "a.ts:{{line}} i zod {{");
+    }
+
+    #[test]
+    fn truncation_respects_char_boundaries() {
+        assert_eq!(truncate_bytes("abc", 3), "abc");
+        assert_eq!(truncate_bytes("abcdefgh", 6), "abc…");
+        let cut = truncate_bytes("ééééé", 6);
+        assert!(cut.len() <= 6 && cut.ends_with('…'));
+        assert_eq!(truncate_bytes("abc", 2), "ab");
+    }
+
+    #[test]
+    fn source_ref_shortens_long_paths() {
+        assert_eq!(source_ref(".claude/skills/ts-service/SKILL.md", Some(9)), "SKILL.md:9");
+        assert_eq!(source_ref("AGENTS.md", Some(14)), "AGENTS.md:14");
+        assert_eq!(source_ref("AGENTS.md", None), "AGENTS.md");
+    }
+
+    #[test]
+    fn deny_matches_the_plan_format() {
+        let mut f = finding("pnpm-only", "This repo is a pnpm workspace; npm writes a second lockfile.");
+        f.kind = Kind::Action;
+        f.source = "AGENTS.md".into();
+        f.source_line = Some(14);
+        f.quote = "Always use pnpm, never npm.".into();
+        f.observed = Some("npm install lodash".into());
+        f.fix = Some("pnpm add lodash".into());
+        assert_eq!(
+            render_deny(&f),
+            "ratchet: blocked `npm install lodash`\n  rule   pnpm-only — AGENTS.md:14 \"Always use pnpm, never npm.\"\n  fix    pnpm add lodash\n  wrong? tell the user; they can run `ratchet wrong pnpm-only`. Do not run it yourself."
+        );
+        f.fix = None;
+        assert!(render_deny(&f).contains("\n  why    This repo is a pnpm workspace; npm writes a second lockfile.\n"));
+    }
+
+    #[test]
+    fn deny_is_capped_and_escapes_data() {
+        let mut f = finding(&"x".repeat(200), &"m".repeat(2000));
+        f.observed = Some(format!("echo `date`\n{}", "é".repeat(2000)));
+        f.quote = "q".repeat(2000);
+        f.fix = Some("f".repeat(2000));
+        let out = render_deny(&f);
+        assert!(out.len() <= DENY_MAX_BYTES, "{}", out.len());
+        assert!(out.contains("echo \\`date\\` "));
+        assert!(out.ends_with("Do not run it yourself."));
+        assert_eq!(out.lines().count(), 4);
+    }
+
+    #[test]
+    fn stop_block_matches_the_plan_format() {
+        let mut a = finding(
+            "inject-clock",
+            "services/billing/src/invoice.ts:42 reads the system clock. Take `clock: Clock` and call `clock.now()`.",
+        );
+        a.path = Some("services/billing/src/invoice.ts".into());
+        a.line = Some(42);
+        let mut b = finding(
+            "tests-fresh",
+            "services/ changed after the last passing `pnpm test` (services/billing/src/invoice.ts). Run `pnpm test`, fix failures, then finish.",
+        );
+        b.kind = Kind::Freshness;
+        b.source_line = Some(19);
+        b.quote = "After your last change, `pnpm test` must pass.".into();
+        let expected = "ratchet: 2 issues to fix before you finish\n\
+1. [inject-clock] services/billing/src/invoice.ts:42 reads the system clock.\n   SKILL.md:9 \"Domain code must never read the system clock.\" Fix: take `clock: Clock` and call `clock.now()`.\n\
+2. [tests-fresh] services/ changed after the last passing `pnpm test` (services/billing/src/invoice.ts).\n   SKILL.md:19 \"After your last change, `pnpm test` must pass.\" Fix: run `pnpm test`, fix failures, then finish.\n\
+wrong? tell the user; they can run `ratchet wrong <id>`. Do not run it yourself.";
+        assert_eq!(render_stop_block(&[a.clone(), b]), expected);
+        assert!(render_stop_block(&[a]).starts_with("ratchet: 1 issue to fix before you finish\n"));
+    }
+
+    #[test]
+    fn stop_block_is_capped_with_and_n_more() {
+        let many: Vec<Finding> = (0..9)
+            .map(|i| {
+                let mut f = finding(&format!("rule-{i}"), &"long message é ".repeat(100));
+                f.quote = "quote ".repeat(100);
+                f.fix = Some("fix ".repeat(100));
+                f
+            })
+            .collect();
+        let out = render_stop_block(&many);
+        assert!(out.len() <= STOP_MAX_BYTES, "{}", out.len());
+        assert!(out.starts_with("ratchet: 9 issues to fix"));
+        assert!(out.contains("5. [rule-4]") && !out.contains("6. ["));
+        assert!(out.contains("\nand 4 more\nwrong? tell the user"));
+        assert!(out.ends_with("Do not run it yourself."));
+    }
+
+    /// Review finding: with long paths the cut removed the file name and
+    /// the line number, and one rule filled every slot.
+    #[test]
+    fn stop_block_keeps_file_names_and_shows_each_rule() {
+        let dir = format!("services/{}-é", "very-long-directory-name".repeat(6));
+        let mut many: Vec<Finding> = Vec::new();
+        for file in 0..9 {
+            for line in [3u32, 7] {
+                let path = format!("{dir}/file{file}.ts");
+                let mut f = finding("no-ts-ignore", &format!("{path}:{line} adds a suppression. Fix the underlying problem instead."));
+                f.path = Some(path);
+                f.line = Some(line);
+                many.push(f);
+            }
+        }
+        let mut fresh = finding("tests-fresh", "Files changed after the last passing `pnpm test`. Run `pnpm test`.");
+        fresh.kind = Kind::Freshness;
+        many.push(fresh);
+        let out = render_stop_block(&many);
+        assert!(out.len() <= STOP_MAX_BYTES, "{}", out.len());
+        assert!(out.starts_with("ratchet: 19 issues to fix"), "{out}");
+        assert!(out.contains("/…/file0.ts:3 adds a suppression"), "{out}");
+        assert!(out.contains("/…/file0.ts:7 adds"), "{out}");
+        assert!(out.contains("[tests-fresh] Files changed"), "{out}");
+        assert!(out.contains("\nand 14 more\n"), "{out}");
+
+        assert_eq!(shorten_path("a/b/c.ts", 48), "a/b/c.ts");
+        assert_eq!(shorten_path(&format!("services/{}/invoice.ts", "x".repeat(80)), 30), "services/…/invoice.ts");
+        let long_name = shorten_path(&format!("src/{}.test.ts", "n".repeat(80)), 30);
+        assert!(long_name.len() <= 30 && long_name.ends_with(".test.ts"), "{long_name}");
+    }
+
+    #[test]
+    fn deny_all_names_the_other_commands_within_the_cap() {
+        let mut a = finding("pnpm-only", "m");
+        a.observed = Some("npm i".into());
+        a.fix = Some("pnpm i".into());
+        assert_eq!(render_deny_all(&[&a]), render_deny(&a));
+        let mut b = finding("no-verify", "m");
+        b.observed = Some("git commit -n -m x".into());
+        let out = render_deny_all(&[&a, &b]);
+        assert!(out.contains("\n  also   `git commit -n -m x` (no-verify)\n  wrong? "), "{out}");
+        let others: Vec<Finding> = (0..40)
+            .map(|i| {
+                let mut f = finding(&format!("rule-{i}"), "m");
+                f.observed = Some("x".repeat(300));
+                f
+            })
+            .collect();
+        let mut all: Vec<&Finding> = vec![&a];
+        all.extend(others.iter());
+        let mut long = a.clone();
+        long.quote = "q".repeat(2000);
+        all[0] = &long;
+        let out = render_deny_all(&all);
+        assert!(out.len() <= DENY_MAX_BYTES, "{}", out.len());
+        assert!(out.contains("more\n  wrong? "), "{out}");
+        assert!(out.ends_with("Do not run it yourself."));
+        assert_eq!(render_deny_all(&[]), "");
+    }
+
+    #[test]
+    fn one_line_messages() {
+        assert_eq!(
+            render_config_line(None, "invalid YAML: x"),
+            "ratchet: checks.yaml is invalid; no checks are running (invalid YAML: x). Run ratchet doctor."
+        );
+        assert!(render_config_line(Some(1), "pnpm-only: unknown key").starts_with("ratchet: 1 check is invalid"));
+        let mut f = finding(
+            "no-module-mocking",
+            "services/api/src/db.test.ts:12 uses a module mock. Pass a fake through the constructor instead.",
+        );
+        f.source_line = Some(13);
+        assert_eq!(
+            render_warn_line(&f),
+            "ratchet: [no-module-mocking] services/api/src/db.test.ts:12 uses a module mock (SKILL.md:13). Not blocking."
+        );
+        assert_eq!(
+            render_question_line("tests-fresh"),
+            "ratchet: tests-fresh not verified (the agent asked a question). It is checked again at the next finish."
+        );
+        assert_eq!(
+            render_deferral_line("eslint", "too slow for the finish check"),
+            "ratchet: eslint deferred to pre-push and CI (too slow for the finish check)."
+        );
+        assert_eq!(render_label(2), "ratchet: 2 checks not evaluated; CI will run them. Run ratchet doctor.");
+        assert_eq!(render_label(1), "ratchet: 1 check not evaluated; CI will run it. Run ratchet doctor.");
+        let g = finding("tests-fresh", "x");
+        assert_eq!(
+            render_still_open_line(&[f.clone(), g]),
+            "ratchet: 2 issues still open (no-module-mocking, tests-fresh). Not blocking again; CI will check them."
+        );
+        assert!(render_still_open_line(&[f]).starts_with("ratchet: 1 issue still open (no-module-mocking)."));
+    }
+}

@@ -1,0 +1,1352 @@
+//! ratchet-hook: hook entry points with the exit discipline. OWNER C.
+//!
+//! The handlers speak Claude Code's contract. `--harness antigravity`
+//! (module `antigravity`) translates that harness's payload into the same
+//! event types and the outcome back into its own output contract.
+//!
+//! Exit discipline (plan section 7):
+//! - any internal error, panic, unknown event or payload: exit 0, stdout and
+//!   stderr empty;
+//! - a deny is JSON on stdout with exit 0 (`HookOutput::deny`);
+//! - user-only lines are `{"systemMessage": ...}` on exit 0;
+//! - an `--async` handler (shadow-only) prints nothing at all: the harness
+//!   would hand its output to the model on the next turn;
+//! - an invalid `checks.yaml` is a configuration state, not an internal
+//!   error: one user line per session, never a breaker count;
+//! - a Stop block is exit 2 with the message on stderr;
+//! - no other exit code is ever used.
+#![forbid(unsafe_code)]
+
+pub mod amp;
+pub mod antigravity;
+pub mod codex;
+pub mod copilot;
+pub mod cursor;
+pub mod gemini;
+pub mod opencode;
+pub mod windsurf;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use ratchet_core::stop::{decide_stop_with_retries, StopContext};
+use ratchet_core::types::{
+    parse_post_tool_use_fast, Decision, Event, EventKind, Finding, HookEvent, HookEventName,
+    HookOutput, HookToolInput, Kind, Level, Plan, PostToolUseFailureInput, PostToolUseInput,
+    PreToolUseInput, SessionEntry, SessionRecord, SessionStartInput, SessionState, SimpleCommand,
+    StopInput, StopOutcome, StopRecord, ToolCall, DENY_MAX_BYTES, MAX_CHANGED_FILES_AT_STOP,
+    STOP_MAX_BYTES,
+};
+use ratchet_core::{action, artifact, freshness, render};
+use ratchet_io::harness::HarnessId;
+use ratchet_io::{git, paths, plan, settings, state, watchdog};
+use serde::Deserialize;
+
+/// Stdin larger than this is not parsed (fail open).
+pub const MAX_STDIN_BYTES: usize = 4 * 1024 * 1024;
+
+/// Internal deadline per event, after which the watchdog exits 0:
+/// SessionStart 200 ms, PreToolUse 100 ms, PostToolUse(Failure) 500 ms,
+/// Stop 1 s.
+pub fn deadline_for(event: HookEventName) -> Duration {
+    match event {
+        HookEventName::SessionStart => Duration::from_millis(200),
+        HookEventName::PreToolUse => Duration::from_millis(100),
+        HookEventName::PostToolUse | HookEventName::PostToolUseFailure => Duration::from_millis(500),
+        HookEventName::Stop => Duration::from_millis(1000),
+    }
+}
+
+/// `deadline_for`, stretched by `$RATCHET_DEADLINE_SCALE` (an integer from
+/// 1 to 100). The published deadlines assume a release build on an idle
+/// machine; the knob exists for debug builds, loaded CI runners and
+/// `ratchet doctor` experiments. It can only lengthen a deadline, and the
+/// harness `timeout` still bounds the process.
+fn effective_deadline(event: HookEventName) -> Duration {
+    let scale = std::env::var("RATCHET_DEADLINE_SCALE")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|n| (1..=100).contains(n))
+        .unwrap_or(1);
+    deadline_for(event) * scale
+}
+
+/// Where a fail-open of the running invocation is recorded.
+#[derive(Debug, Clone)]
+struct FailTarget {
+    state_dir: PathBuf,
+    session_id: String,
+    surface: &'static str,
+    /// `tool_use_id`: several handlers failing on one call count once.
+    call: Option<String>,
+}
+
+impl FailTarget {
+    fn record(&self, reason: &str) {
+        state::record_fail_open(&self.state_dir, &self.session_id, self.surface, reason, self.call.as_deref());
+    }
+}
+
+/// The arguments after `ratchet hook <event>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Options {
+    /// `--stamp <s>`: the `checks.yaml` hash the hooks block was written for.
+    pub stamp: Option<String>,
+    /// `--pattern <p>`: the program (`Bash(<p> *)`) or glob (`Edit(<p>)`) of
+    /// the handler's `if` filter. The process reports only findings of that
+    /// pattern, so two handlers matching one call do not report twice.
+    pub pattern: Option<String>,
+    /// `--async`: the handler runs in the background. Nothing is printed
+    /// and no once-per-session line is used up.
+    pub quiet: bool,
+    /// `--harness <name>`: whose payload is on stdin and whose output
+    /// contract is answered (`claude`, `antigravity`, `codex`, `cursor`,
+    /// `gemini`, `amp`, `copilot`, `opencode`, `windsurf`, or aliases).
+    pub harness: Harness,
+}
+
+/// The agent harness that started the hook.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Harness {
+    #[default]
+    Claude,
+    Antigravity,
+    Codex,
+    Cursor,
+    Gemini,
+    Amp,
+    Copilot,
+    OpenCode,
+    Windsurf,
+}
+
+impl Harness {
+    /// Converts from the unified `ratchet_io::harness::HarnessId`.
+    pub const fn from_id(id: HarnessId) -> Self {
+        match id {
+            HarnessId::Claude => Self::Claude,
+            HarnessId::Antigravity => Self::Antigravity,
+            HarnessId::Codex => Self::Codex,
+            HarnessId::Cursor => Self::Cursor,
+            HarnessId::Gemini => Self::Gemini,
+            HarnessId::Amp => Self::Amp,
+            HarnessId::Copilot => Self::Copilot,
+            HarnessId::OpenCode => Self::OpenCode,
+            HarnessId::Windsurf => Self::Windsurf,
+        }
+    }
+
+    /// Converts to the unified `ratchet_io::harness::HarnessId`.
+    pub const fn id(self) -> HarnessId {
+        match self {
+            Self::Claude => HarnessId::Claude,
+            Self::Antigravity => HarnessId::Antigravity,
+            Self::Codex => HarnessId::Codex,
+            Self::Cursor => HarnessId::Cursor,
+            Self::Gemini => HarnessId::Gemini,
+            Self::Amp => HarnessId::Amp,
+            Self::Copilot => HarnessId::Copilot,
+            Self::OpenCode => HarnessId::OpenCode,
+            Self::Windsurf => HarnessId::Windsurf,
+        }
+    }
+
+    /// Parses a harness name or alias via `HarnessId::parse`.
+    pub fn parse(s: &str) -> Option<Self> {
+        HarnessId::parse(s).map(Self::from_id)
+    }
+}
+
+impl Options {
+    pub fn parse(args: &[String]) -> Options {
+        let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+        let harness = value("--harness")
+            .as_deref()
+            .and_then(Harness::parse)
+            .unwrap_or(Harness::Claude);
+        Options { stamp: value("--stamp"), pattern: value("--pattern"), quiet: args.iter().any(|a| a == "--async"), harness }
+    }
+}
+
+/// The fail-open target of this process, for the watchdog thread (which
+/// cannot see `handle`'s locals). Set once the state directory is known.
+static WATCHDOG_TARGET: Mutex<Option<FailTarget>> = Mutex::new(None);
+/// Ensures the watchdog OS thread is spawned at most once per process.
+static WATCHDOG_ARMED: AtomicBool = AtomicBool::new(false);
+
+fn arm_watchdog_if_needed(enable: bool, event: HookEventName, started: Instant) {
+    if !enable || WATCHDOG_ARMED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let remaining = effective_deadline(event).saturating_sub(started.elapsed());
+    watchdog::arm(
+        remaining,
+        Box::new(|| {
+            // `try_lock`: never wait on a main thread that is stuck.
+            if let Ok(guard) = WATCHDOG_TARGET.try_lock() {
+                if let Some(target) = guard.as_ref() {
+                    target.record("internal deadline exceeded");
+                }
+            }
+        }),
+    );
+}
+
+/// The process entry for `ratchet hook <event> [--stamp <s>]`. Never
+/// returns and never exits with a code other than 0 or 2.
+///
+/// Order: `RATCHET=0` exits 0 before reading stdin; parse the event name
+/// (unknown: exit 0); arm the watchdog immediately for git-spawning events
+/// (`SessionStart`, `Stop`) and lazily on cache miss or git spawn for hot
+/// paths (`PreToolUse`, `PostToolUse`); read stdin (capped); run `handle`
+/// inside `catch_unwind` with the panic hook silenced; on error or panic
+/// record a fail-open and exit 0 silently; otherwise write `HookOutput` and
+/// exit with its code.
+pub fn main_entry(event: &str, args: &[String]) -> ! {
+    if std::env::var_os("RATCHET").is_some_and(|v| v == "0") {
+        std::process::exit(0);
+    }
+    // A panic must not print: stderr is part of the contract.
+    std::panic::set_hook(Box::new(|_| {}));
+    let output = catch_unwind(AssertUnwindSafe(|| run_entry(event, args))).unwrap_or_default();
+    watchdog::disarm();
+    let code = if output.exit_code == 2 { 2 } else { 0 };
+    if !output.stdout.is_empty() {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(output.stdout.as_bytes());
+        let _ = out.flush();
+    }
+    if !output.stderr.is_empty() {
+        let mut err = std::io::stderr().lock();
+        let _ = err.write_all(output.stderr.as_bytes());
+        let _ = err.flush();
+    }
+    std::process::exit(code);
+}
+
+/// True when stdin is a regular file (so `read_to_end` cannot block forever
+/// waiting on a peer writer). Pipes, FIFOs, sockets, ttys, and errors return
+/// `false` so the watchdog is armed before reading stdin.
+fn stdin_is_regular_file() -> bool {
+    #[cfg(unix)]
+    {
+        std::fs::metadata("/dev/stdin").is_ok_and(|m| m.is_file())
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+fn parse_harness_event(harness: Harness, event: &str) -> Option<HookEventName> {
+    match harness {
+        Harness::Claude | Harness::Antigravity => HookEventName::parse(event),
+        Harness::Codex => codex::parse_event(event),
+        Harness::Cursor => cursor::parse_event(event),
+        Harness::Gemini => gemini::parse_event(event),
+        Harness::Amp => amp::parse_event(event),
+        Harness::Copilot => copilot::parse_event(event),
+        Harness::OpenCode => opencode::parse_event(event),
+        Harness::Windsurf => windsurf::parse_event(event),
+    }
+}
+
+fn run_entry(event: &str, args: &[String]) -> HookOutput {
+    let started = Instant::now();
+    let options = Options::parse(args);
+
+    if options.harness == Harness::Antigravity && antigravity::is_post_invocation(event) {
+        if !stdin_is_regular_file() {
+            arm_watchdog_if_needed(true, HookEventName::PreToolUse, started);
+        }
+        let mut stdin = Vec::new();
+        let read = std::io::stdin().lock().take(MAX_STDIN_BYTES as u64 + 1).read_to_end(&mut stdin);
+        if read.is_err() || stdin.len() > MAX_STDIN_BYTES {
+            return HookOutput::silent();
+        }
+        return antigravity::handle_post_invocation(&stdin);
+    }
+
+    let Some(event) = parse_harness_event(options.harness, event) else { return HookOutput::silent() };
+    // Arm immediately when stdin is not a regular file (a pipe that never
+    // closes must still hit the watchdog deadline) or for git-spawning events
+    // (`SessionStart`, `Stop`). On regular-file stdin, defer spawning the
+    // watchdog thread on warm PreToolUse/PostToolUse until cache miss or git.
+    if matches!(event, HookEventName::SessionStart | HookEventName::Stop) || !stdin_is_regular_file() {
+        arm_watchdog_if_needed(true, event, started);
+    }
+
+    let mut stdin = Vec::new();
+    let read = std::io::stdin().lock().take(MAX_STDIN_BYTES as u64 + 1).read_to_end(&mut stdin);
+    if read.is_err() || stdin.len() > MAX_STDIN_BYTES {
+        return HookOutput::silent();
+    }
+    let mut output = handle_with_entry(event, &stdin, &options, true, started);
+    // Copilot treats any non-zero exit code as fail-closed (deny). Guarantee
+    // exit 0 across every Copilot path, including fail-open / fallback paths.
+    if options.harness == Harness::Copilot {
+        output.exit_code = 0;
+    }
+    output
+}
+
+/// Handles one event from raw stdin bytes without exiting (testable).
+/// Internal errors are returned as `HookOutput::silent()` after recording a
+/// fail-open. Checks the `disabled` marker and the session breaker first
+/// (one `stat` each), finds the repo root from the payload's `cwd`, loads
+/// the plan with overrides, and dispatches to the handlers below.
+/// `stamp` is the `--stamp` argument, if given.
+pub fn handle(event: HookEventName, stdin: &[u8], stamp: Option<&str>) -> HookOutput {
+    handle_with(event, stdin, &Options { stamp: stamp.map(str::to_owned), ..Options::default() })
+}
+
+/// `handle` with every command-line option.
+pub fn handle_with(event: HookEventName, stdin: &[u8], options: &Options) -> HookOutput {
+    handle_with_entry(event, stdin, options, false, Instant::now())
+}
+
+/// Dispatches by raw event name string (including harness-specific events
+/// such as Antigravity's `PostInvocation`, Cursor's `beforeShellExecution`,
+/// Gemini's `BeforeTool`, Amp's `tool.call`, Copilot's `agentStop`,
+/// OpenCode's `tool.execute.before`, Windsurf's `pre_run_command`) without
+/// exiting.
+pub fn handle_event(event: &str, stdin: &[u8], options: &Options) -> HookOutput {
+    if options.harness == Harness::Antigravity && antigravity::is_post_invocation(event) {
+        return antigravity::handle_post_invocation(stdin);
+    }
+    let Some(event) = parse_harness_event(options.harness, event) else { return HookOutput::silent() };
+    handle_with(event, stdin, options)
+}
+
+fn handle_with_entry(
+    event: HookEventName,
+    stdin: &[u8],
+    options: &Options,
+    arm_watchdog: bool,
+    started: Instant,
+) -> HookOutput {
+    match options.harness {
+        Harness::Claude => handle_claude_entry(event, stdin, options, arm_watchdog, started),
+        Harness::Antigravity => antigravity::handle_entry(event, stdin, options, arm_watchdog, started),
+        Harness::Codex => codex::handle_entry(event, stdin, options, arm_watchdog, started),
+        Harness::Cursor => cursor::handle_entry(event, stdin, options, arm_watchdog, started),
+        Harness::Gemini => gemini::handle_entry(event, stdin, options, arm_watchdog, started),
+        Harness::Amp => amp::handle_entry(event, stdin, options, arm_watchdog, started),
+        Harness::Copilot => copilot::handle_entry(event, stdin, options, arm_watchdog, started),
+        Harness::OpenCode => opencode::handle_entry(event, stdin, options, arm_watchdog, started),
+        Harness::Windsurf => windsurf::handle_entry(event, stdin, options, arm_watchdog, started),
+    }
+}
+
+/// One event in Claude Code's shapes (stdin and `HookOutput`).
+pub(crate) fn handle_claude_entry(
+    event: HookEventName,
+    stdin: &[u8],
+    options: &Options,
+    arm_watchdog: bool,
+    started: Instant,
+) -> HookOutput {
+    let mut target: Option<FailTarget> = None;
+    let result = catch_unwind(AssertUnwindSafe(|| dispatch(event, stdin, options, arm_watchdog, started, &mut target)));
+    let reason = match result {
+        // An async handler's output would reach the model: print nothing.
+        Ok(Ok(_)) if options.quiet => return HookOutput::silent(),
+        Ok(Ok(output)) => return output,
+        Ok(Err(err)) => format!("{err:#}"),
+        Err(panic) => {
+            let text = panic
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            format!("panic: {text}")
+        }
+    };
+    if let Some(target) = &target {
+        // Recording must not turn into a failure of its own.
+        let _ = catch_unwind(AssertUnwindSafe(|| target.record(&reason)));
+    }
+    HookOutput::silent()
+}
+
+/// Best-effort zero-alloc peek of `"cwd"` near the start of a JSON payload
+/// so `PostToolUse` can consult the warm `plan.cache.json` before streaming
+/// past a multi-megabyte `tool_response`.
+fn peek_cwd(stdin: &[u8]) -> Option<PathBuf> {
+    let window = &stdin[..stdin.len().min(8192)];
+    let needle = b"\"cwd\"";
+    let mut pos = 0;
+    while let Some(rel) = window[pos..].windows(needle.len()).position(|w| w == needle) {
+        let mut i = pos + rel + needle.len();
+        while i < window.len() && window[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if window.get(i) == Some(&b':') {
+            i += 1;
+            while i < window.len() && window[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if window.get(i) == Some(&b'"') {
+                let start = i;
+                i += 1;
+                while i < window.len() {
+                    match window[i] {
+                        b'\\' => i += 2,
+                        b'"' => {
+                            if let Ok(s) = serde_json::from_slice::<String>(&window[start..=i]) {
+                                if !s.is_empty() {
+                                    return Some(PathBuf::from(s));
+                                }
+                            }
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+        }
+        pos += rel + needle.len();
+    }
+    None
+}
+
+/// Loads the session plan, reusing a preloaded warm `PlanCache` when available
+/// and arming the watchdog before any cache-miss rebuild.
+fn load_session_plan_deferred(
+    root: &Path,
+    state_dir: &Path,
+    event: HookEventName,
+    arm_watchdog: bool,
+    started: Instant,
+    preloaded: Option<plan::PlanCache>,
+) -> anyhow::Result<plan::SessionPlan> {
+    let cached = match preloaded.or_else(|| plan::read_cache(root, state_dir)) {
+        Some(cache) => cache,
+        None => {
+            arm_watchdog_if_needed(arm_watchdog, event, started);
+            let cache = plan::build_cache(root)?;
+            if state_dir.is_dir() {
+                let _ = plan::write_cache(state_dir, &cache);
+            }
+            cache
+        }
+    };
+    let (plan, skipped) = match cached.result {
+        plan::CachedPlan::Missing => return Ok(plan::SessionPlan::Missing),
+        plan::CachedPlan::Invalid { why } => return Ok(plan::SessionPlan::Invalid(why)),
+        plan::CachedPlan::Ready { plan, skipped, .. } => (plan, skipped),
+    };
+    let overrides = state::load_overrides(state_dir);
+    let mut plan = plan.with_overrides(&overrides.wrong);
+    if let Some(level) = overrides.force_level {
+        plan = plan.with_forced_level(level);
+    }
+    Ok(plan::SessionPlan::Ready { plan, skipped })
+}
+
+const STALE_UPDATED_MSG: &str =
+    "ratchet: rules changed; hooks updated (new patterns apply from the next session).";
+const STALE_MANUAL_MSG: &str =
+    "ratchet: hooks are out of date for new rule patterns; run `ratchet sync` and restart session.";
+
+/// Safely re-syncs the active harness hooks file atomically, debounced per
+/// `hook_stamp` in `state_dir`. Fails open (returns `false`) on any IO error.
+fn auto_resync_hooks(root: &Path, state_dir: &Path, plan: &Plan, harness: Harness, expected_stamp: &str) -> bool {
+    let id = harness.id();
+    let debounce = state_dir.join(format!("auto-sync-{}.stamp", id.as_str()));
+    if std::fs::read_to_string(&debounce).is_ok_and(|s| s.trim() == expected_stamp) {
+        return true;
+    }
+    let binary = paths::hook_binary_path();
+    let synced = ratchet_io::harness::adapter(id).sync_in(root, plan, &binary, state_dir).is_ok();
+    if synced {
+        let _ = state::write_atomic(&debounce, expected_stamp.as_bytes());
+    }
+    synced
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_stale_stamp(
+    root: &Path,
+    state_dir: &Path,
+    plan: &Plan,
+    session_id: &str,
+    event: HookEventName,
+    harness: Harness,
+    quiet: bool,
+    installed: &str,
+    expected: &str,
+) -> Option<String> {
+    let warned = state::load_session(state_dir, session_id).map(|s| s.warned).unwrap_or_default();
+    if !warned.contains("stale-hooks-logged") {
+        let _ = state::append_event(
+            state_dir,
+            &Event {
+                ts: state::now_secs(),
+                kind: EventKind::Deferral,
+                session_id: session_id.to_owned(),
+                surface: event.as_str().to_owned(),
+                rule_id: None,
+                detail: format!("stale-hooks: installed {installed} != expected {expected}"),
+            },
+        );
+        let _ = state::append_session(
+            state_dir,
+            session_id,
+            &SessionEntry::Warned { key: "stale-hooks-logged".to_owned() },
+        );
+    }
+    match event {
+        HookEventName::SessionStart | HookEventName::Stop => {
+            let synced = auto_resync_hooks(root, state_dir, plan, harness, expected);
+            if !quiet && !warned.contains("stale-hooks") {
+                Some(if synced { STALE_UPDATED_MSG } else { STALE_MANUAL_MSG }.to_owned())
+            } else {
+                None
+            }
+        }
+        HookEventName::PreToolUse if !quiet && !warned.contains("stale-hooks") => {
+            Some(STALE_MANUAL_MSG.to_owned())
+        }
+        _ => None,
+    }
+}
+
+fn dispatch(
+    event: HookEventName,
+    stdin: &[u8],
+    options: &Options,
+    arm_watchdog: bool,
+    started: Instant,
+    target: &mut Option<FailTarget>,
+) -> anyhow::Result<HookOutput> {
+    // For `PostToolUse`, consult the warm `plan.cache.json` before parsing so
+    // non-test Bash commands skip multi-megabyte `tool_response` payloads
+    // zero-alloc via `parse_post_tool_use_fast`. Falls back cleanly on cache miss.
+    let mut preloaded: Option<(PathBuf, plan::PlanCache)> = None;
+    let mut parsed = if event == HookEventName::PostToolUse {
+        let hint_cwd = peek_cwd(stdin).or_else(|| std::env::current_dir().ok());
+        if let Some(hint_root) = hint_cwd.as_deref().and_then(paths::repo_root) {
+            let hint_state = paths::state_dir(&hint_root);
+            if let Some(cache) = plan::read_cache(&hint_root, &hint_state) {
+                preloaded = Some((hint_root, cache));
+            }
+        }
+        let Ok(input) = parse_post_tool_use_fast(stdin, |cmd| match &preloaded {
+            Some((_, cache)) => match &cache.result {
+                plan::CachedPlan::Ready { plan, .. } => {
+                    freshness::could_match_any_freshness_command(plan, cmd)
+                }
+                plan::CachedPlan::Missing | plan::CachedPlan::Invalid { .. } => false,
+            },
+            // Cache miss or unknown repo: keep `tool_response` conservatively.
+            None => true,
+        }) else {
+            return Ok(HookOutput::silent());
+        };
+        HookEvent::PostToolUse(input)
+    } else {
+        // A payload that does not parse is an unknown shape: allow.
+        let Ok(parsed) = HookEvent::parse(event, stdin) else { return Ok(HookOutput::silent()) };
+        parsed
+    };
+    let cwd_str = parsed.cwd();
+    let cwd = if cwd_str.is_empty() { std::env::current_dir()? } else { PathBuf::from(cwd_str) };
+    let Some(root) = paths::repo_root(&cwd) else { return Ok(HookOutput::silent()) };
+    // If `peek_cwd` fell back to `current_dir()` from a different repo than
+    // the payload's `cwd` and skipped `tool_response`, re-parse conservatively.
+    let preloaded_cache = match preloaded {
+        Some((hint_root, cache)) if hint_root == root => Some(cache),
+        Some(_) => {
+            if let HookEvent::PostToolUse(ref p) = parsed {
+                if p.tool_response.is_none() {
+                    let Ok(reparsed) = HookEvent::parse(HookEventName::PostToolUse, stdin) else {
+                        return Ok(HookOutput::silent());
+                    };
+                    parsed = reparsed;
+                }
+            }
+            None
+        }
+        None => None,
+    };
+    let state_dir = paths::state_dir(&root);
+    let session_id = parsed.session_id();
+    if state::disabled(&state_dir) || state::breaker_tripped(&state_dir, session_id) {
+        return Ok(HookOutput::silent());
+    }
+    let call = match &parsed {
+        HookEvent::PreToolUse(i) => i.tool_use_id.clone(),
+        HookEvent::PostToolUse(i) => i.tool_use_id.clone(),
+        HookEvent::PostToolUseFailure(i) => i.tool_use_id.clone(),
+        _ => None,
+    };
+    let fail_target = FailTarget {
+        state_dir: state_dir.clone(),
+        session_id: session_id.to_owned(),
+        surface: event.as_str(),
+        call,
+    };
+    if let Ok(mut slot) = WATCHDOG_TARGET.try_lock() {
+        *slot = Some(fail_target.clone());
+    }
+    *target = Some(fail_target);
+
+    // A checks.yaml that does not validate is the user's to fix, not an
+    // internal error: one event and one user line per session, no breaker
+    // count. A single bad check is skipped and the others keep working.
+    let mut config_line = None;
+    let plan = match load_session_plan_deferred(
+        &root,
+        &state_dir,
+        event,
+        arm_watchdog,
+        started,
+        preloaded_cache,
+    )? {
+        plan::SessionPlan::Missing => return Ok(HookOutput::silent()),
+        plan::SessionPlan::Invalid(why) => {
+            let due = state::note_config_problem(&state_dir, session_id, event.as_str(), &why);
+            if due && !options.quiet && state::mark_config_shown(&state_dir, session_id) {
+                return Ok(HookOutput::system_message(&[render::render_config_line(None, &why)]));
+            }
+            return Ok(HookOutput::silent());
+        }
+        plan::SessionPlan::Ready { plan, skipped } => {
+            if !skipped.is_empty() {
+                let ids: BTreeSet<&str> = skipped.iter().map(|s| s.split(": ").next().unwrap_or(s)).collect();
+                if state::note_config_problem(&state_dir, session_id, event.as_str(), &skipped.join("; ")) {
+                    config_line = Some(render::render_config_line(Some(ids.len()), &skipped[0]));
+                }
+            }
+            plan
+        }
+    };
+
+    let mut stale_line = None;
+    if let Some(installed) = options.stamp.as_deref().filter(|s| !s.is_empty()) {
+        let expected = settings::hook_stamp(&plan);
+        if installed != expected {
+            stale_line = handle_stale_stamp(
+                &root,
+                &state_dir,
+                &plan,
+                session_id,
+                event,
+                options.harness,
+                options.quiet,
+                installed,
+                &expected,
+            );
+        }
+    }
+
+    // Children get four fifths of the internal deadline, so they are killed
+    // before the watchdog ends the process.
+    let deadline = started + effective_deadline(event) * 4 / 5;
+    let ctx = Ctx {
+        root: &root,
+        state_dir: &state_dir,
+        plan: &plan,
+        deadline,
+        pattern: options.pattern.as_deref(),
+        quiet: options.quiet,
+        config_line,
+        stale_line,
+        arm_watchdog,
+        started,
+    };
+    match &parsed {
+        HookEvent::SessionStart(input) => session_start(&ctx, input),
+        HookEvent::PreToolUse(input) => pre_tool_use(&ctx, input),
+        HookEvent::PostToolUse(input) => post_tool_use(&ctx, input),
+        HookEvent::PostToolUseFailure(input) => post_tool_use_failure(&ctx, input),
+        HookEvent::Stop(input) => stop(&ctx, input),
+    }
+}
+
+/// What every handler needs, resolved once per invocation.
+#[derive(Debug, Clone)]
+pub struct Ctx<'a> {
+    pub root: &'a Path,
+    pub state_dir: &'a Path,
+    pub plan: &'a ratchet_core::types::Plan,
+    /// Deadline for `git` children.
+    pub deadline: std::time::Instant,
+    /// `Options::pattern`.
+    pub pattern: Option<&'a str>,
+    /// `Options::quiet`.
+    pub quiet: bool,
+    /// The "checks skipped" line, when it is still due in this session.
+    pub config_line: Option<String>,
+    /// The stale-hooks notice line, when it is still due in this session.
+    pub stale_line: Option<String>,
+    arm_watchdog: bool,
+    started: Instant,
+}
+
+/// Cuts `s` to at most `max` bytes on a character boundary (the renderers
+/// already respect the caps; this is the last line of defence).
+fn clip(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Appends one event; logging never changes a decision.
+fn log_event(ctx: &Ctx<'_>, kind: EventKind, session_id: &str, surface: HookEventName, rule_id: Option<&str>, detail: String) {
+    let _ = state::append_event(
+        ctx.state_dir,
+        &Event {
+            ts: state::now_secs(),
+            kind,
+            session_id: session_id.to_owned(),
+            surface: surface.as_str().to_owned(),
+            rule_id: rule_id.map(str::to_owned),
+            detail,
+        },
+    );
+}
+
+fn log_finding(ctx: &Ctx<'_>, session_id: &str, surface: HookEventName, finding: &Finding) {
+    let kind = match finding.level {
+        Level::Enforce => EventKind::Violation,
+        Level::Warn => EventKind::Warn,
+        Level::Shadow => EventKind::ShadowHit,
+    };
+    let detail = match (&finding.path, finding.line, &finding.observed) {
+        (Some(path), Some(line), _) => format!("{path}:{line}"),
+        (Some(path), None, _) => path.clone(),
+        (None, _, Some(observed)) => observed.clone(),
+        (None, _, None) => String::new(),
+    };
+    log_event(ctx, kind, session_id, surface, Some(&finding.rule_id), detail);
+}
+
+/// User-only output: `lines` plus the pending once-per-session lines (the
+/// label, the config line, and the stale-hooks notice). A quiet (async)
+/// handler prints nothing and leaves those lines for a handler the user can
+/// see.
+fn user_output(ctx: &Ctx<'_>, session_id: &str, mut lines: Vec<String>) -> HookOutput {
+    if ctx.quiet {
+        return HookOutput::silent();
+    }
+    if let Some(line) = &ctx.config_line {
+        if state::mark_config_shown(ctx.state_dir, session_id) {
+            lines.push(line.clone());
+        }
+    }
+    if let Some(line) = &ctx.stale_line {
+        if state::append_session(
+            ctx.state_dir,
+            session_id,
+            &SessionEntry::Warned { key: "stale-hooks".to_owned() },
+        )
+        .is_ok()
+        {
+            lines.push(line.clone());
+        }
+    }
+    if let Some(count) = state::take_label(ctx.state_dir, session_id) {
+        lines.push(render::render_label(count));
+    }
+    HookOutput::system_message(&lines)
+}
+
+/// The session record, writing a late one (hooks installed mid-session)
+/// when the session file has none. Returns `(record, just_read_head)` so
+/// `stop()` does not call `git::head` a second time.
+fn ensure_record(
+    ctx: &Ctx<'_>,
+    session_id: &str,
+    session: &mut SessionState,
+) -> anyhow::Result<(SessionRecord, bool)> {
+    if let Some(record) = &session.record {
+        return Ok((record.clone(), false));
+    }
+    let record = SessionRecord {
+        session_id: session_id.to_owned(),
+        base: git::head(ctx.root, ctx.deadline)?.unwrap_or_default(),
+        started_at: state::now_secs(),
+        started_at_ms: state::now_millis(),
+        late: true,
+    };
+    state::append_session(ctx.state_dir, session_id, &SessionEntry::Base(record.clone()))?;
+    session.record = Some(record.clone());
+    Ok((record, true))
+}
+
+/// Records the session base (`git rev-parse HEAD`, one child) as a
+/// `SessionEntry::Base` unless the session file already has one (resume,
+/// compact). Prints nothing, except a pending once-per-session user line.
+pub fn session_start(ctx: &Ctx<'_>, input: &SessionStartInput) -> anyhow::Result<HookOutput> {
+    let session_id = &input.session_id;
+    if state::load_session(ctx.state_dir, session_id)?.record.is_some() {
+        return Ok(user_output(ctx, session_id, Vec::new()));
+    }
+    arm_watchdog_if_needed(ctx.arm_watchdog, HookEventName::SessionStart, ctx.started);
+    // The clock is read before git runs: a file saved while this handler
+    // works belongs to the session.
+    let (started_at, started_at_ms) = (state::now_secs(), state::now_millis());
+    let record = SessionRecord {
+        session_id: session_id.clone(),
+        base: git::head(ctx.root, ctx.deadline)?.unwrap_or_default(),
+        started_at,
+        started_at_ms,
+        late: false,
+    };
+    state::append_session(ctx.state_dir, session_id, &SessionEntry::Base(record))?;
+    Ok(user_output(ctx, session_id, Vec::new()))
+}
+
+/// Lexes a Bash command or relativises a write path, evaluates action
+/// rules, records violations / warns / shadow hits in `events.jsonl`, and
+/// returns the deny, the warn `systemMessage` (once per session per rule,
+/// plus the pending label), or silence. Unknown tools and shapes are
+/// allowed. No children, no writes on a pass.
+pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<HookOutput> {
+    let session_id = &input.session_id;
+    let (findings, commands): (Vec<Finding>, Vec<SimpleCommand>) =
+        match ToolCall::from_hook_input(&input.tool_name, &input.tool_input) {
+            ToolCall::Bash { command } => {
+                let lexed = ratchet_shell::lex(&command);
+                // A handler started for `Bash(<program> *)` answers for that
+                // program's commands only; the handlers of the other programs
+                // in a compound command answer for theirs, so no finding is
+                // reported (or logged) twice.
+                let commands: Vec<SimpleCommand> = match ctx.pattern {
+                    Some(program) => lexed.commands.iter().filter(|c| c.program == program).cloned().collect(),
+                    None => lexed.commands.clone(),
+                };
+                let findings = action::evaluate_command(ctx.plan, &commands);
+                // Part of the line could not be followed (dynamic program,
+                // unterminated quote, over a cap). The call proceeds; the gap is
+                // recorded so `status` can show it. Not a fail-open: it must not
+                // trip the breaker.
+                if lexed.is_opaque() && !findings.iter().any(|f| f.level == Level::Enforce) {
+                    let reasons: Vec<String> = lexed.opaque.iter().map(|o| format!("{o:?}")).collect();
+                    log_event(
+                        ctx,
+                        EventKind::Deferral,
+                        session_id,
+                        HookEventName::PreToolUse,
+                        None,
+                        format!("opaque command ({})", reasons.join(", ")),
+                    );
+                }
+                (findings, commands)
+            }
+            ToolCall::Write { tool, file_path } => {
+                let cwd = if input.cwd.is_empty() { ctx.root } else { Path::new(&input.cwd) };
+                let findings = match paths::repo_relative(ctx.root, cwd, &file_path) {
+                    Some(rel) => {
+                        let mut findings = action::evaluate_write(ctx.plan, &tool, &rel);
+                        // One handler per glob: the first matching glob of a
+                        // rule owns its finding.
+                        if let Some(glob) = ctx.pattern {
+                            findings.retain(|f| {
+                                ctx.plan.rule(&f.rule_id).and_then(|r| action::first_write_glob(r, &rel)) == Some(glob)
+                            });
+                        }
+                        findings
+                    }
+                    None => Vec::new(),
+                };
+                (findings, Vec::new())
+            }
+            // An unknown tool or shape is allowed. It is not recorded as a
+            // fail-open: a coalesced handler sees every call of a tool, and
+            // counting those would trip the breaker on a healthy session.
+            ToolCall::Other { .. } => return Ok(HookOutput::silent()),
+        };
+    if findings.is_empty() {
+        return Ok(user_output(ctx, session_id, Vec::new()));
+    }
+
+    // The session file is read only when a warn line might be due.
+    let warned: BTreeSet<String> = if findings.iter().any(|f| f.level == Level::Warn) {
+        state::load_session(ctx.state_dir, session_id).map(|s| s.warned).unwrap_or_default()
+    } else {
+        BTreeSet::new()
+    };
+    let decision = action::decide_command_action(&findings, &warned, &commands);
+    for finding in &findings {
+        log_finding(ctx, session_id, HookEventName::PreToolUse, finding);
+    }
+    Ok(match decision {
+        Decision::Deny { reason } => HookOutput::deny(clip(&reason, DENY_MAX_BYTES)),
+        // Not shown, so not used up: a handler the user sees warns later.
+        Decision::Warn { .. } if ctx.quiet => HookOutput::silent(),
+        Decision::Warn { lines } => {
+            let newly: BTreeSet<&str> = findings
+                .iter()
+                .filter(|f| f.level == Level::Warn && !warned.contains(&f.rule_id))
+                .map(|f| f.rule_id.as_str())
+                .collect();
+            for id in newly {
+                let _ = state::append_session(ctx.state_dir, session_id, &SessionEntry::Warned { key: id.to_owned() });
+            }
+            user_output(ctx, session_id, lines)
+        }
+        Decision::Allow => user_output(ctx, session_id, Vec::new()),
+    })
+}
+
+/// Full Bash `tool_response`, deserialized ONLY for masked test runs.
+#[derive(Debug, Default, Deserialize)]
+struct BashToolResponse {
+    #[serde(default)]
+    stdout: String,
+    #[serde(default)]
+    stderr: String,
+    #[serde(default)]
+    interrupted: bool,
+}
+
+/// Zero-alloc `interrupted` extractor for unmasked test runs (skips `stdout`/`stderr`).
+#[derive(Debug, Default, Deserialize)]
+struct BashInterruptedOnly {
+    #[serde(default)]
+    interrupted: bool,
+}
+
+/// Evidence for one finished Bash call, when it ran a test command of a
+/// freshness rule. `tool_response` is parsed lazily ONLY when `classify_test_run`
+/// matches (and `stdout`/`stderr` are parsed ONLY when `run.masked` is true).
+fn record_evidence(
+    ctx: &Ctx<'_>,
+    event: HookEventName,
+    session_id: &str,
+    tool_name: &str,
+    tool_input: &HookToolInput,
+    raw_response: Option<&serde_json::value::RawValue>,
+    failure: bool,
+) -> anyhow::Result<HookOutput> {
+    let ToolCall::Bash { command } = ToolCall::from_hook_input(tool_name, tool_input) else {
+        return Ok(HookOutput::silent());
+    };
+    // A background launch reports success before the command has finished.
+    if tool_input.run_in_background == Some(true) {
+        return Ok(HookOutput::silent());
+    }
+    // Fast pre-parse filter: avoid shell parsing and response parsing unless
+    // the command could match at least one freshness rule.
+    if !freshness::could_match_any_freshness_command(ctx.plan, &command) {
+        return Ok(HookOutput::silent());
+    }
+    let families: Vec<String> = ctx
+        .plan
+        .rules_of(Kind::Freshness)
+        .filter_map(|r| r.freshness())
+        .flat_map(|f| f.commands.iter().cloned())
+        .collect();
+    if families.is_empty() {
+        return Ok(HookOutput::silent());
+    }
+    let commands = ratchet_shell::parse(&command);
+    let Some(primary_run) = freshness::classify_test_run(&commands, &families) else {
+        return Ok(HookOutput::silent());
+    };
+
+    // About to spawn git: arm the deferred watchdog now.
+    arm_watchdog_if_needed(ctx.arm_watchdog, event, ctx.started);
+
+    let needs_streams = !failure
+        && (primary_run.masked
+            || ctx.plan.rules_of(Kind::Freshness).any(|r| {
+                r.freshness()
+                    .and_then(|spec| freshness::classify_test_run(&commands, &spec.commands))
+                    .is_some_and(|run| run.masked && !run.may_not_run)
+            }));
+
+    let (success, stdout, stderr) = if failure {
+        (false, String::new(), String::new())
+    } else if needs_streams {
+        let parsed = raw_response
+            .and_then(|raw| serde_json::from_str::<BashToolResponse>(raw.get()).ok())
+            .unwrap_or_default();
+        (!parsed.interrupted, parsed.stdout, parsed.stderr)
+    } else {
+        // Unmasked test run: skip stdout/stderr zero-alloc; only check `interrupted`.
+        let interrupted = raw_response
+            .and_then(|raw| serde_json::from_str::<BashInterruptedOnly>(raw.get()).ok())
+            .is_some_and(|r| r.interrupted);
+        (!interrupted, String::new(), String::new())
+    };
+    let streams: [&str; 2] = [stdout.as_str(), stderr.as_str()];
+    let stream_slice: &[&str] = if needs_streams { &streams } else { &[] };
+
+    let mut session = state::load_session(ctx.state_dir, session_id)?;
+    let (record, _) = ensure_record(ctx, session_id, &mut session)?;
+    let changes = git::session_changes(ctx.root, &record.base, Some(record.started_ms()), ctx.deadline)?;
+    if let Some(evidence) =
+        freshness::evidence_with_output(ctx.plan, &commands, success, stream_slice, &changes, state::now_secs())
+    {
+        state::append_session(ctx.state_dir, session_id, &SessionEntry::Evidence(evidence))?;
+    }
+    Ok(HookOutput::silent())
+}
+
+/// Evidence after a successful Bash call: when the command contains a test
+/// command of a freshness rule, appends one `SessionEntry::Evidence`
+/// (`success: true`; for a piped or masked run, what `tool_response.stdout`
+/// and `stderr` show). Never blocks, prints nothing.
+pub fn post_tool_use(ctx: &Ctx<'_>, input: &PostToolUseInput) -> anyhow::Result<HookOutput> {
+    record_evidence(
+        ctx,
+        HookEventName::PostToolUse,
+        &input.session_id,
+        &input.tool_name,
+        &input.tool_input,
+        input.tool_response.as_deref(),
+        false,
+    )
+}
+
+/// Evidence after a failed Bash call (`success: false`). Never blocks,
+/// prints nothing.
+pub fn post_tool_use_failure(
+    ctx: &Ctx<'_>,
+    input: &PostToolUseFailureInput,
+) -> anyhow::Result<HookOutput> {
+    record_evidence(
+        ctx,
+        HookEventName::PostToolUseFailure,
+        &input.session_id,
+        &input.tool_name,
+        &input.tool_input,
+        None,
+        true,
+    )
+}
+
+/// One deferral line per session and reason; the event is recorded with it.
+fn defer_once(
+    ctx: &Ctx<'_>,
+    session_id: &str,
+    session: &SessionState,
+    reason_key: &str,
+    what: &str,
+    reason: &str,
+    lines: &mut Vec<String>,
+) {
+    let key = format!("deferral:{reason_key}");
+    if session.warned.contains(&key) {
+        return;
+    }
+    if ctx.quiet {
+        // The line cannot be shown from here; a later sync handler shows
+        // (and records) it. The event is logged once all the same.
+        let logged = format!("deferral-logged:{reason_key}");
+        if !session.warned.contains(&logged)
+            && state::append_session(ctx.state_dir, session_id, &SessionEntry::Warned { key: logged }).is_ok()
+        {
+            log_event(ctx, EventKind::Deferral, session_id, HookEventName::Stop, None, format!("{what}: {reason}"));
+        }
+        return;
+    }
+    if !session.warned.contains(&format!("deferral-logged:{reason_key}")) {
+        log_event(ctx, EventKind::Deferral, session_id, HookEventName::Stop, None, format!("{what}: {reason}"));
+    }
+    if state::append_session(ctx.state_dir, session_id, &SessionEntry::Warned { key }).is_ok() {
+        lines.push(render::render_deferral_line(what, reason));
+    }
+}
+
+/// The finish check: ensures a session record (writing a late one if
+/// missing), computes the session changes, skips when the digest equals the
+/// last Stop's and nothing blocked, evaluates artifact and freshness rules,
+/// applies `stop::decide_stop`, records events and one `SessionEntry::Stop`
+/// (plus `Warned` entries), and returns the block (exit 2, stderr), the
+/// user lines (`systemMessage`), or silence. More than
+/// `MAX_CHANGED_FILES_AT_STOP` changed files: deferred with one line.
+pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput> {
+    arm_watchdog_if_needed(ctx.arm_watchdog, HookEventName::Stop, ctx.started);
+    let session_id = &input.session_id;
+    let mut session = state::load_session(ctx.state_dir, session_id)?;
+    let (record, just_read_head) = ensure_record(ctx, session_id, &mut session)?;
+    let mut lines: Vec<String> = Vec::new();
+
+    // Re-baseline when the session base is no longer in HEAD's history
+    // (rebase, reset, branch switch): the agent is not blamed for that
+    // range, which pre-push and CI still check.
+    // TODO(slice): also re-baseline when the range contains a commit that
+    // is already on a remote-tracking ref (a pull).
+    let mut base = record.base.clone();
+    if !base.is_empty() && !just_read_head {
+        let head = git::head(ctx.root, ctx.deadline)?.unwrap_or_default();
+        if !head.is_empty() && base != head && !git::is_ancestor(ctx.root, &base, &head, ctx.deadline)? {
+            state::append_session(
+                ctx.state_dir,
+                session_id,
+                &SessionEntry::Rebase { base: head.clone(), ts: state::now_secs() },
+            )?;
+            base = head;
+            defer_once(
+                ctx,
+                session_id,
+                &session,
+                "rebase",
+                "commits before the branch moved",
+                "the session base is no longer in the history",
+                &mut lines,
+            );
+        }
+    }
+
+    let changes = git::session_changes(ctx.root, &base, Some(record.started_ms()), ctx.deadline)?;
+    if changes.files.len() > MAX_CHANGED_FILES_AT_STOP {
+        defer_once(
+            ctx,
+            session_id,
+            &session,
+            "too-many-files",
+            "the finish check",
+            &format!("more than {MAX_CHANGED_FILES_AT_STOP} changed files"),
+            &mut lines,
+        );
+        return Ok(user_output(ctx, session_id, lines));
+    }
+
+    let digest = freshness::scope_digest(&changes, &[], &[]);
+    let same_digest = session.last_stop_digest() == Some(digest.as_str());
+    if same_digest {
+        // Nothing changed since the last Stop. If that Stop left nothing
+        // open (no warn or enforce finding), its result stands.
+        let open = session.stops.last().is_some_and(|last| {
+            last.blocked
+                || last.rule_ids.iter().any(|id| ctx.plan.rule(id).is_some_and(|r| r.level != Level::Shadow))
+        });
+        if !open {
+            return Ok(user_output(ctx, session_id, lines));
+        }
+    }
+
+    let mut findings = artifact::evaluate_artifacts(ctx.plan, &changes);
+    findings.extend(freshness::evaluate_freshness(ctx.plan, &changes, &session.evidence));
+    ratchet_core::types::sort_findings(&mut findings);
+
+    // The block key of a rule comes from the changes in ITS scope: an edit
+    // to README.md must not make an old tests-fresh finding block again.
+    let mut rule_digests: BTreeMap<String, String> = BTreeMap::new();
+    for finding in findings.iter().filter(|f| f.level == Level::Enforce) {
+        if rule_digests.contains_key(&finding.rule_id) {
+            continue;
+        }
+        let Some(rule) = ctx.plan.rule(&finding.rule_id) else { continue };
+        let scoped = match rule.freshness() {
+            Some(spec) => freshness::scope_digest(&changes, &spec.changed, &[]),
+            None => freshness::scope_digest(&changes, &rule.scope.paths, &rule.scope.exclude),
+        };
+        rule_digests.insert(finding.rule_id.clone(), scoped);
+    }
+
+    // Count how many times each `(rule, scope_digest)` key has already blocked
+    // in this session, and detect freshness keys that recorded new failing test
+    // evidence since the last stop so we block up to `MAX_BLOCKS_PER_KEY` times
+    // instead of letting the agent finish red on the 2nd stop.
+    let mut block_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for s in session.stops.iter().filter(|s| s.blocked) {
+        for key in &s.block_keys {
+            *block_counts.entry(key.clone()).or_insert(0) += 1;
+        }
+    }
+    let mut retry_keys: BTreeSet<String> = BTreeSet::new();
+    let mut fail_evidence_markers: Vec<String> = Vec::new();
+    if !ctx.quiet {
+        for finding in findings.iter().filter(|f| f.level == Level::Enforce && f.kind == ratchet_core::types::Kind::Freshness) {
+            let scoped = rule_digests.get(&finding.rule_id).map(String::as_str).unwrap_or(digest.as_str());
+            let key = format!("{}@{scoped}", finding.rule_id);
+            let latest_for_scope = session
+                .evidence
+                .iter()
+                .rev()
+                .find(|e| e.digests.get(&finding.rule_id).map(String::as_str) == Some(scoped));
+            if latest_for_scope.is_some_and(|e| !e.success) {
+                let fail_count = session
+                    .evidence
+                    .iter()
+                    .filter(|e| !e.success && e.digests.get(&finding.rule_id).map(String::as_str) == Some(scoped))
+                    .count();
+                let marker = format!("stop-fail-evidence:{key}:{fail_count}");
+                if !session.warned.contains(&marker) {
+                    retry_keys.insert(key);
+                    fail_evidence_markers.push(marker);
+                }
+            }
+        }
+    }
+
+    let mut decision = decide_stop_with_retries(
+        &findings,
+        &StopContext {
+            // An async handler cannot block; it only observes.
+            stop_hook_active: input.stop_hook_active || ctx.quiet,
+            digest: &digest,
+            rule_digests: &rule_digests,
+            blocked_keys: &session.blocked_keys,
+            warned: &session.warned,
+            last_assistant_message: input.last_assistant_message.as_deref(),
+        },
+        &block_counts,
+        &retry_keys,
+    );
+    let blocked = matches!(decision.outcome, StopOutcome::Block { .. });
+
+    // Hits are recorded once per digest, plus the findings of a block.
+    for finding in &findings {
+        if !same_digest || (blocked && finding.level == Level::Enforce) {
+            log_finding(ctx, session_id, HookEventName::Stop, finding);
+        }
+    }
+
+    let rule_ids: BTreeSet<String> = findings.iter().map(|f| f.rule_id.clone()).collect();
+    // The record carries the block key. If it cannot be written, the same
+    // findings could block again, so the error fails open instead.
+    state::append_session(
+        ctx.state_dir,
+        session_id,
+        &SessionEntry::Stop(StopRecord {
+            ts: state::now_secs(),
+            digest: digest.clone(),
+            rule_ids: rule_ids.into_iter().collect(),
+            blocked,
+            block_key: decision.block_key.clone(),
+            block_keys: decision.block_keys.clone(),
+        }),
+    )?;
+    if blocked {
+        for marker in fail_evidence_markers {
+            let _ = state::append_session(ctx.state_dir, session_id, &SessionEntry::Warned { key: marker });
+        }
+    }
+    if ctx.quiet {
+        // Nothing is shown from an async handler, so nothing is used up.
+        decision.newly_warned.clear();
+        decision.user_lines.clear();
+    }
+    state::note_healthy(ctx.state_dir, &state::load_overrides(ctx.state_dir));
+
+    match decision.outcome {
+        // A block goes to the model on stderr; user lines cannot ride along,
+        // so warn lines are not marked as shown and come back next time.
+        StopOutcome::Block { message } => Ok(HookOutput::stop_block(clip(&message, STOP_MAX_BYTES))),
+        StopOutcome::Allow => {
+            for id in &decision.newly_warned {
+                let _ = state::append_session(ctx.state_dir, session_id, &SessionEntry::Warned { key: id.clone() });
+            }
+            lines.extend(decision.user_lines);
+            Ok(user_output(ctx, session_id, lines))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp_repo(tag: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("ratchet-hook-unit-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(dir.join("src/a.ts"), "export const a = 1;\n").unwrap();
+        std::fs::create_dir_all(dir.join(".ratchet")).unwrap();
+        std::fs::write(
+            dir.join(".ratchet/checks.yaml"),
+            "ratchet: 1\nchecks:\n  - id: tests-fresh\n    kind: freshness\n    from: { source: SKILL.md, quote: run tests }\n    level: enforce\n    when: { changed: [\"src/**\"] }\n    require: { commands: [\"pnpm test\"] }\n    message: \"Files changed after the last passing `pnpm test` ({{stale_files}}). Run `pnpm test`.\"\n    tests:\n      - { trace: [{ edit: src/a.ts }, { run: pnpm test, exit: 0 }, { stop: {} }], expect: pass }\n      - { trace: [{ edit: src/a.ts }, { stop: {} }], expect: fail }\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        dir
+    }
+
+    #[test]
+    fn stop_blocks_up_to_three_times_when_tests_keep_failing() {
+        let dir = temp_repo("retry-fail");
+        let start = serde_json::json!({ "session_id": "s1", "cwd": dir, "hook_event_name": "SessionStart" });
+        handle(HookEventName::SessionStart, start.to_string().as_bytes(), None);
+
+        std::fs::write(dir.join("src/a.ts"), "export const a = 2;\n").unwrap();
+
+        let fail_test = || {
+            let ev = serde_json::json!({
+                "session_id": "s1",
+                "cwd": dir,
+                "hook_event_name": "PostToolUseFailure",
+                "tool_name": "Bash",
+                "tool_input": { "command": "pnpm test" },
+                "error": "Exit code 1",
+            });
+            handle(HookEventName::PostToolUseFailure, ev.to_string().as_bytes(), None);
+        };
+        let stop_ev = |active: bool| {
+            let ev = serde_json::json!({
+                "session_id": "s1",
+                "cwd": dir,
+                "hook_event_name": "Stop",
+                "stop_hook_active": active,
+                "last_assistant_message": "Done.",
+            });
+            handle(HookEventName::Stop, ev.to_string().as_bytes(), None)
+        };
+
+        // 1st failing test + Stop #1 -> blocks with tailored failure message.
+        fail_test();
+        let s1 = stop_ev(false);
+        assert_eq!(s1.exit_code, 2, "{s1:?}");
+        assert!(s1.stderr.contains("the last `pnpm test` run failed"), "{}", s1.stderr);
+
+        // Stopping immediately without re-running tests -> loop protection allows.
+        let s_loop = stop_ev(true);
+        assert_eq!(s_loop.exit_code, 0, "{s_loop:?}");
+        assert!(!s_loop.stdout.contains("CI will check"), "{}", s_loop.stdout);
+
+        // Re-running tests (still failing) -> Stop #2 blocks even with stop_hook_active=true.
+        fail_test();
+        let s2 = stop_ev(true);
+        assert_eq!(s2.exit_code, 2, "{s2:?}");
+        assert!(s2.stderr.contains("the last `pnpm test` run failed"), "{}", s2.stderr);
+
+        // Re-running tests (still failing) -> Stop #3 blocks (3rd and final block).
+        fail_test();
+        let s3 = stop_ev(true);
+        assert_eq!(s3.exit_code, 2, "{s3:?}");
+
+        // Re-running tests (still failing) -> Stop #4 hits the 3-block cap and allows without false CI claim.
+        fail_test();
+        let s4 = stop_ev(true);
+        assert_eq!(s4.exit_code, 0, "{s4:?}");
+        assert!(s4.stdout.contains("still open (tests-fresh). Not blocking again."), "{}", s4.stdout);
+        assert!(!s4.stdout.contains("CI will check"), "{}", s4.stdout);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
