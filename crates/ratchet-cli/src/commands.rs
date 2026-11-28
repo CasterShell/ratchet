@@ -64,9 +64,10 @@ const MAX_SCREEN_ROWS: usize = 20;
 pub fn run(command: Command) -> Result<i32> {
     match command {
         Command::Hook { event, rest } => ratchet_hook::main_entry(&event, &rest),
-        Command::Init { yes, inline, dry_run, merge, no_hooks, harness, bin, git_hook, ci } => {
+        Command::Init { yes, level, inline, dry_run, merge, no_hooks, harness, bin, git_hook, ci } => {
             init(InitOptions {
                 yes,
+                level: level.as_deref(),
                 inline,
                 dry_run,
                 merge,
@@ -77,7 +78,8 @@ pub fn run(command: Command) -> Result<i32> {
                 ci,
             })
         }
-        Command::Setup { inline, git_hook, ci, harness, yes, dry_run } => setup(SetupOptions {
+        Command::Setup { level, inline, git_hook, ci, harness, yes, dry_run } => setup(SetupOptions {
+            level: level.as_deref(),
             inline,
             git_hook,
             ci,
@@ -90,9 +92,11 @@ pub fn run(command: Command) -> Result<i32> {
         Command::Add { pack, list, level, inline, no_hooks, harness } => {
             add_pack(pack.as_deref(), list, level.as_deref(), inline.as_deref(), no_hooks, harness.as_deref())
         }
-        Command::Propose { stdin, file, inline, dry_run, no_hooks, harness } => propose(ProposeOptions {
+        Command::Propose { stdin, file, prompt, level, inline, dry_run, no_hooks, harness } => propose(ProposeOptions {
             stdin,
             file: file.as_deref(),
+            prompt,
+            level: level.as_deref(),
             inline,
             dry_run,
             no_hooks,
@@ -840,6 +844,7 @@ fn short_source(source: &str, line: Option<u32>) -> String {
 
 struct InitOptions<'a> {
     yes: bool,
+    level: Option<&'a str>,
     inline: bool,
     dry_run: bool,
     merge: bool,
@@ -848,6 +853,70 @@ struct InitOptions<'a> {
     bin: Option<&'a Path>,
     git_hook: bool,
     ci: bool,
+}
+
+/// Applies `requested` as the starting level for each rule while respecting
+/// `max_level` (e.g., hedged rules capped at `warn`) and fixture-polarity rules
+/// (rules without both `ok` and `bad` fixtures stay in `shadow` so generated
+/// configs always validate cleanly).
+fn effective_starting_level(rule: &Rule, requested: Level) -> Level {
+    let cap = if !rule.is_supported() || !rule.tests.has_both_polarities() {
+        Level::Shadow
+    } else {
+        rule.max_level.unwrap_or(Level::Enforce)
+    };
+    requested.min(cap)
+}
+
+fn apply_starting_level(rules: &mut [Rule], requested: Level) {
+    for rule in rules {
+        rule.level = effective_starting_level(rule, requested);
+    }
+}
+
+fn next_starting_level(level: Level) -> Level {
+    match level {
+        Level::Enforce => Level::Warn,
+        Level::Warn => Level::Shadow,
+        Level::Shadow => Level::Enforce,
+    }
+}
+
+fn format_level_counts(rules: &[Rule], fallback: Level) -> String {
+    let enforce = rules.iter().filter(|r| r.level == Level::Enforce).count();
+    let warn = rules.iter().filter(|r| r.level == Level::Warn).count();
+    let shadow = rules.iter().filter(|r| r.level == Level::Shadow).count();
+    let mut parts = Vec::new();
+    if enforce > 0 {
+        parts.push(format!("{enforce} enforce"));
+    }
+    if warn > 0 {
+        parts.push(format!("{warn} warn"));
+    }
+    if shadow > 0 {
+        parts.push(format!("{shadow} shadow"));
+    }
+    match parts.len() {
+        0 => fallback.as_str().to_string(),
+        1 => {
+            if enforce > 0 {
+                "enforce".to_string()
+            } else if warn > 0 {
+                "warn".to_string()
+            } else {
+                "shadow".to_string()
+            }
+        }
+        _ => parts.join(", "),
+    }
+}
+
+fn level_guidance_line(level: Level) -> &'static str {
+    match level {
+        Level::Enforce => "Enforcing by default. Downgrade any rule: `ratchet demote <id> --to warn|shadow` (or `ratchet wrong <id>` to mute locally).",
+        Level::Warn => "Installed at warn. Enforce anytime with `ratchet promote <id> --to enforce`, or silence with `ratchet demote <id> --to shadow`.",
+        Level::Shadow => "Installed at shadow (observing silently). Run `ratchet status` to review hits and `ratchet promote <id> --to warn|enforce` when ready.",
+    }
 }
 
 /// Fast toolchain probe that skips the full-repo `find_migration_dirs` walk
@@ -1090,6 +1159,7 @@ fn parse_toggle_indices(input: &str, max: usize) -> Option<Vec<usize>> {
 
 struct ScreenOpts<'a> {
     selected: &'a [bool],
+    level: Level,
     inline: bool,
     no_hooks: bool,
     git_hook: bool,
@@ -1136,8 +1206,13 @@ fn render_screen(
     } else {
         ""
     };
+    let level_banner = match opts.level {
+        Level::Enforce => "ENFORCE by default (blocks violations with fix hints; downgrade anytime with --level warn|shadow or `ratchet demote`)",
+        Level::Warn => "WARN (warns the agent with fix hints without blocking)",
+        Level::Shadow => "SHADOW (observed in the background, never shown, never blocking)",
+    };
     out.push_str(&format!(
-        " {} proposed{origin_note}, all in SHADOW (observed in the background, never shown, never blocking)\n",
+        " {} proposed{origin_note}, {level_banner}\n",
         plural(proposals.len(), "check", "checks")
     ));
     let show_history = backtest_report.is_some_and(|bt| bt.total_hits() > 0);
@@ -1254,7 +1329,12 @@ fn render_screen(
                 .map(HarnessId::hooks_rel_path)
                 .collect();
             if !hook_files.is_empty() {
-                targets_desc.push(format!("{} (local, background observers)", hook_files.join(" · ")));
+                let hook_note = if opts.level == Level::Shadow {
+                    "local, background observers"
+                } else {
+                    "local, pre-tool enforcement hooks"
+                };
+                targets_desc.push(format!("{} ({hook_note})", hook_files.join(" · ")));
             }
         }
         if opts.git_hook {
@@ -1497,8 +1577,12 @@ fn init(opts: InitOptions<'_>) -> Result<i32> {
 
     let mut selected = vec![true; kept.len()];
     let mut inline = opts.inline;
+    let mut starting_level = match opts.level {
+        Some(s) => parse_level(s)?,
+        None => Level::Enforce,
+    };
 
-    let make_screen = |sel: &[bool], inl: bool| {
+    let make_screen = |sel: &[bool], inl: bool, lvl: Level| {
         render_screen(
             &files,
             &tc,
@@ -1506,6 +1590,7 @@ fn init(opts: InitOptions<'_>) -> Result<i32> {
             &left,
             &ScreenOpts {
                 selected: sel,
+                level: lvl,
                 inline: inl,
                 no_hooks: opts.no_hooks,
                 git_hook: opts.git_hook,
@@ -1517,7 +1602,7 @@ fn init(opts: InitOptions<'_>) -> Result<i32> {
         )
     };
 
-    out!("{}", make_screen(&selected, inline));
+    out!("{}", make_screen(&selected, inline, starting_level));
     if kept.is_empty() {
         outln!(" Nothing written. Add normative sentences (\"Never run npm\") to a guidance file, or write {} by hand.", paths::CHECKS_FILE);
         return Ok(0);
@@ -1531,18 +1616,22 @@ fn init(opts: InitOptions<'_>) -> Result<i32> {
     if !opts.yes {
         let stdin = std::io::stdin();
         if !stdin.is_terminal() {
-            outln!(" Not a terminal: nothing written. Re-run with --yes to accept all in shadow.");
+            outln!(
+                " Not a terminal: nothing written. Re-run with --yes to accept all ({}) or --level warn|shadow to downgrade.",
+                starting_level.as_str()
+            );
             return Ok(1);
         }
         loop {
             let n_sel = selected.iter().filter(|&&b| b).count();
             let accept_label = if n_sel == kept.len() {
-                "accept all (shadow)".to_string()
+                format!("accept all ({})", starting_level.as_str())
             } else {
-                format!("accept {n_sel}/{} (shadow)", kept.len())
+                format!("accept {n_sel}/{} ({})", kept.len(), starting_level.as_str())
             };
             let inline_label = if inline { "checks.yaml" } else { "inline blocks" };
-            out!(" [Enter] {accept_label}  [1,3] toggle  [i] {inline_label}  [p] prose  [q] quit > ");
+            let next_lvl = next_starting_level(starting_level).as_str();
+            out!(" [Enter] {accept_label}  [1,3] toggle  [l] level->{next_lvl}  [i] {inline_label}  [p] prose  [q] quit > ");
             std::io::stdout().flush().ok();
             let mut line = String::new();
             if stdin.lock().read_line(&mut line)? == 0 {
@@ -1552,9 +1641,13 @@ fn init(opts: InitOptions<'_>) -> Result<i32> {
             let input = line.trim();
             match input {
                 "" | "y" | "yes" => break,
+                "l" => {
+                    starting_level = next_starting_level(starting_level);
+                    out!("\n{}", make_screen(&selected, inline, starting_level));
+                }
                 "i" => {
                     inline = !inline;
-                    out!("\n{}", make_screen(&selected, inline));
+                    out!("\n{}", make_screen(&selected, inline, starting_level));
                 }
                 "p" => out!("{}", render_prose(&left)),
                 "q" | "n" | "no" => {
@@ -1566,16 +1659,16 @@ fn init(opts: InitOptions<'_>) -> Result<i32> {
                         for idx in indices {
                             selected[idx] = !selected[idx];
                         }
-                        out!("\n{}", make_screen(&selected, inline));
+                        out!("\n{}", make_screen(&selected, inline, starting_level));
                     } else {
-                        outln!(" Unknown option `{other}`. Use Enter, numbers like 1,3, i, p, or q.");
+                        outln!(" Unknown option `{other}`. Use Enter, numbers like 1,3, l, i, p, or q.");
                     }
                 }
             }
         }
     }
 
-    let rules: Vec<Rule> = kept
+    let mut rules: Vec<Rule> = kept
         .iter()
         .enumerate()
         .filter(|(i, _)| selected[*i])
@@ -1585,19 +1678,22 @@ fn init(opts: InitOptions<'_>) -> Result<i32> {
         outln!(" No checks selected; nothing written.");
         return Ok(1);
     }
+    apply_starting_level(&mut rules, starting_level);
+    let level_label = format_level_counts(&rules, starting_level);
 
     outln!();
     if inline {
         let (written_files, fallback_rules) = write_inline_proposals(&root, &rules)?;
         for (rel, count) in &written_files {
-            outln!("Inserted {} inline into {rel} (all shadow).", plural(*count, "check", "checks"));
+            outln!("Inserted {} inline into {rel} ({level_label}).", plural(*count, "check", "checks"));
         }
         if !fallback_rules.is_empty() {
             let comments = if configured.is_none() { prose_comments(&left) } else { Vec::new() };
             let added = write_or_merge_checks_yaml(&root, &fallback_rules, &comments)?;
             if added > 0 {
+                let fb_label = format_level_counts(&fallback_rules, starting_level);
                 outln!(
-                    "Note: {} could not be placed inline (source is not a scanned markdown guidance file); wrote to {} (all shadow).",
+                    "Note: {} could not be placed inline (source is not a scanned markdown guidance file); wrote to {} ({fb_label}).",
                     plural(added, "check", "checks"),
                     paths::CHECKS_FILE,
                 );
@@ -1606,14 +1702,14 @@ fn init(opts: InitOptions<'_>) -> Result<i32> {
     } else if configured.is_some() {
         let added = write_or_merge_checks_yaml(&root, &rules, &[])?;
         outln!(
-            "Merged {} into {} (all shadow). Commit this file.",
+            "Merged {} into {} ({level_label}). Commit this file.",
             plural(added, "new check", "new checks"),
             paths::CHECKS_FILE,
         );
     } else {
         let comments = prose_comments(&left);
         write_or_merge_checks_yaml(&root, &rules, &comments)?;
-        outln!("Wrote {} ({}, all shadow). Commit this file.", paths::CHECKS_FILE, plural(rules.len(), "check", "checks"));
+        outln!("Wrote {} ({}, {level_label}). Commit this file.", paths::CHECKS_FILE, plural(rules.len(), "check", "checks"));
     }
 
     if !opts.no_hooks {
@@ -1626,7 +1722,7 @@ fn init(opts: InitOptions<'_>) -> Result<i32> {
     if opts.ci {
         ci_init_in(&root, false, false, true)?;
     }
-    outln!("Next: `ratchet status` shows what the checks would have caught; `ratchet promote <id> --to warn|enforce` turns one on.");
+    outln!("{}", level_guidance_line(starting_level));
     Ok(0)
 }
 
@@ -1635,6 +1731,7 @@ fn init(opts: InitOptions<'_>) -> Result<i32> {
 // ---------------------------------------------------------------------------
 
 struct SetupOptions<'a> {
+    level: Option<&'a str>,
     inline: bool,
     git_hook: bool,
     ci: bool,
@@ -1731,6 +1828,11 @@ fn setup(opts: SetupOptions<'_>) -> Result<i32> {
 
     let harness_list = det.names().join(", ");
 
+    let mut starting_level = match opts.level {
+        Some(s) => parse_level(s)?,
+        None => Level::Enforce,
+    };
+
     if opts.dry_run {
         let mut fixtures_passed = 0usize;
         for r in &audit_rules {
@@ -1741,8 +1843,9 @@ fn setup(opts: SetupOptions<'_>) -> Result<i32> {
             }
         }
         outln!(
-            "Dry run: would install {} ({} total), {} passed, sync hooks for {}{}{}.",
+            "Dry run: would install {} ({}, {} total), {} passed, sync hooks for {}{}{}.",
             plural(kept.len(), "new rule", "new rules"),
+            starting_level.as_str(),
             plural(audit_rules.len(), "rule", "rules"),
             plural(fixtures_passed, "fixture", "fixtures"),
             harness_list,
@@ -1755,14 +1858,19 @@ fn setup(opts: SetupOptions<'_>) -> Result<i32> {
     if !opts.yes {
         let stdin = std::io::stdin();
         if !stdin.is_terminal() {
-            outln!("Not a terminal: nothing written. Re-run with --yes to run setup non-interactively.");
+            outln!(
+                "Not a terminal: nothing written. Re-run with --yes to run setup non-interactively ({}) or pass --level warn|shadow.",
+                starting_level.as_str()
+            );
             return Ok(1);
         }
-        out!(
-            "Proceed to install {} (shadow) and sync hooks for {}? [Y/n] ",
+        outln!(
+            "Install {} ({}) and sync hooks for {}?",
             plural(kept.len(), "new rule", "new rules"),
+            starting_level.as_str(),
             harness_list,
         );
+        out!("  [Enter] {}  [w] warn  [s] shadow  [n] abort > ", starting_level.as_str());
         std::io::stdout().flush().ok();
         let mut line = String::new();
         if stdin.lock().read_line(&mut line)? == 0 {
@@ -1770,19 +1878,27 @@ fn setup(opts: SetupOptions<'_>) -> Result<i32> {
             return Ok(1);
         }
         let ans = line.trim().to_ascii_lowercase();
-        if !matches!(ans.as_str(), "" | "y" | "yes") {
-            outln!("Aborted; nothing written.");
-            return Ok(1);
+        match ans.as_str() {
+            "" | "y" | "yes" => {}
+            "e" | "enforce" => starting_level = Level::Enforce,
+            "w" | "warn" => starting_level = Level::Warn,
+            "s" | "shadow" => starting_level = Level::Shadow,
+            _ => {
+                outln!("Aborted; nothing written.");
+                return Ok(1);
+            }
         }
     }
 
     // 4. Write new rules (inline or checks.yaml).
-    let new_rules: Vec<Rule> = kept.iter().map(|p| p.rule.clone()).collect();
+    let mut new_rules: Vec<Rule> = kept.iter().map(|p| p.rule.clone()).collect();
+    apply_starting_level(&mut new_rules, starting_level);
+    let level_label = format_level_counts(&new_rules, starting_level);
     if !new_rules.is_empty() {
         if opts.inline {
             let (written_files, fallback_rules) = write_inline_proposals(&root, &new_rules)?;
             for (rel, count) in &written_files {
-                outln!("Inserted {} inline into {rel} (shadow).", plural(*count, "rule", "rules"));
+                outln!("Inserted {} inline into {rel} ({level_label}).", plural(*count, "rule", "rules"));
             }
             if !fallback_rules.is_empty() {
                 let comments = if configured.is_none() && !from_starter_packs {
@@ -1792,7 +1908,8 @@ fn setup(opts: SetupOptions<'_>) -> Result<i32> {
                 };
                 let added = write_or_merge_checks_yaml(&root, &fallback_rules, &comments)?;
                 if added > 0 {
-                    outln!("Wrote {} to {} (shadow).", plural(added, "rule", "rules"), paths::CHECKS_FILE);
+                    let fb_label = format_level_counts(&fallback_rules, starting_level);
+                    outln!("Wrote {} to {} ({fb_label}).", plural(added, "rule", "rules"), paths::CHECKS_FILE);
                 }
             }
         } else {
@@ -1803,7 +1920,7 @@ fn setup(opts: SetupOptions<'_>) -> Result<i32> {
             };
             let added = write_or_merge_checks_yaml(&root, &new_rules, &comments)?;
             if added > 0 {
-                outln!("Wrote {} to {} (shadow).", plural(added, "rule", "rules"), paths::CHECKS_FILE);
+                outln!("Wrote {} to {} ({level_label}).", plural(added, "rule", "rules"), paths::CHECKS_FILE);
             }
         }
     } else if configured.is_none() {
@@ -1855,17 +1972,21 @@ fn setup(opts: SetupOptions<'_>) -> Result<i32> {
         format!(", {}", extras.join(", "))
     };
     outln!(
-        "Setup complete: {} installed, {} passed, hooks synced for {}{extra_suffix}.",
+        "Setup complete: {} installed ({}), {} passed, hooks synced for {}{extra_suffix}.",
         plural(loaded.plan.rules.len(), "rule", "rules"),
+        format_level_counts(&loaded.plan.rules, starting_level),
         plural(fixtures_passed, "fixture", "fixtures"),
         harness_list,
     );
+    outln!("{}", level_guidance_line(starting_level));
     Ok(if fixtures_failed == 0 { 0 } else { 1 })
 }
 
 struct ProposeOptions<'a> {
     stdin: bool,
     file: Option<&'a Path>,
+    prompt: bool,
+    level: Option<&'a str>,
     inline: bool,
     dry_run: bool,
     no_hooks: bool,
@@ -1873,6 +1994,206 @@ struct ProposeOptions<'a> {
 }
 
 const SYNTHETIC_PROPOSE_SOURCE: &str = "<propose>";
+const MAX_PROMPT_CLAIMS: usize = 60;
+
+/// Extracts the quoted sentence from a `W102` diagnostic message (`unchecked claim: "..."`).
+fn extract_w102_quote(msg: &str) -> Option<&str> {
+    let rest = msg.strip_prefix("unchecked claim: \"")?;
+    rest.strip_suffix('"')
+}
+
+/// Generates a compact, self-contained, pipe-ready LLM prompt for turning
+/// unchecked prose guidance into fixture-verified Ratchet rule blocks.
+/// Works out of the box with zero API keys:
+/// `ratchet propose --prompt | claude -p | ratchet propose --stdin`
+fn propose_prompt(root: &Path) -> Result<i32> {
+    let guidance_files = discover_audit_guidance(root);
+    let tc = detect_toolchain_fast(root, false);
+
+    // Collect existing rule IDs and verbatim quotes from checks.yaml + inline blocks.
+    let mut existing_ids: BTreeSet<String> = BTreeSet::new();
+    let mut existing_quotes: BTreeSet<String> = BTreeSet::new();
+    if let Ok(Some(loaded)) = plan_io::load_plan(root) {
+        for r in loaded.plan.rules {
+            existing_ids.insert(r.id);
+            let q = r.from.quote.trim();
+            if !q.is_empty() {
+                existing_quotes.insert(q.to_ascii_lowercase());
+            }
+        }
+    }
+
+    // Collect unchecked claims via `lint` (W102) plus uncovered normative sentences.
+    let mut claims: Vec<(String, u32, String)> = Vec::new();
+    let mut seen_claims: BTreeSet<(String, u32, String)> = BTreeSet::new();
+
+    if let Ok(input) = crate::lint::collect(&crate::lint::LintOptions {
+        paths: Vec::new(),
+        json: false,
+        strict: false,
+    }) {
+        for f in &input.files {
+            for br in &f.compiled.rules {
+                existing_ids.insert(br.rule.id.clone());
+                let q = br.rule.from.quote.trim();
+                if !q.is_empty() {
+                    existing_quotes.insert(q.to_ascii_lowercase());
+                }
+            }
+        }
+        for rules in input.sidecars.values() {
+            for r in rules {
+                existing_ids.insert(r.id.clone());
+                let q = r.from.quote.trim();
+                if !q.is_empty() {
+                    existing_quotes.insert(q.to_ascii_lowercase());
+                }
+            }
+        }
+        let report = crate::lint::lint(&input, &crate::lint::DiskFacts, false);
+        for d in &report.diagnostics {
+            if d.code == ratchet_core::skill::Code::W102 {
+                let quote = extract_w102_quote(&d.message).unwrap_or(&d.message).trim();
+                if !quote.is_empty() && !existing_quotes.contains(&quote.to_ascii_lowercase()) {
+                    let key = (d.file.clone(), d.line, quote.to_string());
+                    if seen_claims.insert(key.clone()) {
+                        claims.push(key);
+                    }
+                }
+            }
+        }
+    }
+
+    // Also include normative prose sentences not covered by an existing rule block or advice section.
+    for (rel, text) in &guidance_files {
+        let parsed = skill::parse_skill_file(rel, text);
+        let ruled_sections: BTreeSet<usize> = parsed
+            .blocks
+            .iter()
+            .filter(|b| b.kind == ratchet_core::skill::BlockKind::Rule)
+            .map(|b| b.section)
+            .collect();
+        let first_advice_marker = parsed.advice_markers.iter().copied().min();
+        for s in guidance::split_sentences(rel, text) {
+            if !s.normative {
+                continue;
+            }
+            if first_advice_marker.is_some_and(|m| s.line >= m) {
+                continue;
+            }
+            let sec_idx = parsed
+                .sections
+                .iter()
+                .position(|sec| sec.start_line <= s.line && s.line <= sec.end_line);
+            if let Some(idx) = sec_idx {
+                if ruled_sections.contains(&idx) || parsed.sections[idx].advice_heading {
+                    continue;
+                }
+            }
+            let trimmed = s.text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if existing_quotes.iter().any(|q| q == &lower || q.contains(&lower) || lower.contains(q)) {
+                continue;
+            }
+            let key = (rel.clone(), s.line, trimmed.to_string());
+            if seen_claims.insert(key.clone()) {
+                claims.push(key);
+            }
+        }
+    }
+
+    claims.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+
+    let mut prompt = String::new();
+    prompt.push_str(
+        "Convert the enforceable, deterministically checkable rules from this repository's guidance files into Ratchet rule blocks ready to pipe directly into `ratchet propose --stdin`.\n\
+         Skip purely subjective/style advice that cannot be checked deterministically by shell command, file path, added diff line, or test freshness.\n\n",
+    );
+
+    // Repository context
+    prompt.push_str("## Repository context\n");
+    let mut tc_bits = Vec::new();
+    if let Some(pm) = &tc.package_manager {
+        tc_bits.push(format!("package manager: {pm}"));
+    }
+    if let Some(cmd) = &tc.test_command {
+        tc_bits.push(format!("test command: `{cmd}`"));
+    }
+    if !tc_bits.is_empty() {
+        prompt.push_str(&format!("- Toolchain: {}\n", tc_bits.join(" · ")));
+    }
+    if guidance_files.is_empty() {
+        prompt.push_str("- Guidance files: none discovered\n");
+    } else {
+        let names: Vec<&str> = guidance_files.iter().map(|(p, _)| p.as_str()).collect();
+        prompt.push_str(&format!("- Guidance files: {}\n", names.join(", ")));
+    }
+    if existing_ids.is_empty() {
+        prompt.push_str("- Existing rule IDs: none\n");
+    } else {
+        let ids: Vec<&str> = existing_ids.iter().map(String::as_str).collect();
+        prompt.push_str(&format!(
+            "- Existing rule IDs (do NOT reuse or duplicate): {}\n",
+            ids.join(", ")
+        ));
+    }
+
+    // Unchecked prose claims
+    prompt.push_str("\n## Unchecked prose guidance claims\n");
+    if claims.is_empty() {
+        prompt.push_str("(No unchecked normative prose claims were found in the repository's guidance files.)\n");
+    } else {
+        for (file, line, quote) in claims.iter().take(MAX_PROMPT_CLAIMS) {
+            prompt.push_str(&format!("- {file}:{line}: \"{quote}\"\n"));
+        }
+        if claims.len() > MAX_PROMPT_CLAIMS {
+            prompt.push_str(&format!(
+                "- (... {} more claims omitted for brevity)\n",
+                claims.len() - MAX_PROMPT_CLAIMS
+            ));
+        }
+    }
+
+    // Exact Ratchet schema & mandatory fixture contract
+    prompt.push_str(
+        "\n## Ratchet rule format and mandatory fixture contract\n\
+         Emit one markdown section per rule (`## <rule-id>` followed by the exact verbatim quote from above, then a fenced ```` ```rule ```` block), OR a `checks.yaml` document (`ratchet: 1` + `checks:`).\n\
+         Every rule MUST follow these exact rules or `ratchet propose --stdin` will reject it:\n\
+         1. Set `level: enforce` (or `level: warn` for soft/hedged guidance; users can also pass `--level warn|shadow` to `ratchet propose`).\n\
+         2. Include a concrete, actionable `fix:` (what command or action the agent should take instead).\n\
+         3. MANDATORY fixtures: every rule MUST include at least one `ok:` (must NOT trigger the rule) AND at least one `bad:` (MUST trigger the rule). Ratchet runs every `ok:` / `bad:` example through its real matchers and rejects any failing or fixtureless rule.\n\
+         4. Use ONLY valid keys for the chosen `when:` type:\n\
+            - `when: run` (before shell command): `id`, `when`, `level`, `deny` (`PROGRAM [SUBCOMMAND] [FLAG] [*]`, comma-separated), `pattern` (regex), `use` (`prog => replacement {{args}}`), `say`, `fix`, `ok` (command), `bad` (command).\n\
+            - `when: write` (before file write): `id`, `when`, `level`, `deny` (repo-relative path globs), `say`, `fix`, `ok` (path), `bad` (path).\n\
+            - `when: commit` (added diff lines): `id`, `when`, `level`, `pattern` (regex), `in` / `except` (path globs), `say`, `fix`, `ok` (single code line), `bad` (single code line).\n\
+            - `when: finish` (before agent stops): `id`, `when`, `level`, `require` (test command), `after` (path globs), `say`, `fix`, `ok` / `bad` (traces like `edit src/a.ts -> run pnpm test -> stop`).\n\
+            - Diff checks (e.g. append-only migrations / forbidden added files) use YAML inside ```` ```rule ```` with `kind: artifact`, `from: { source, quote }`, `scope: { paths }`, `check: { diff: { modified_or_deleted: true | added: true, existed_at: base } }`, `message`, `fix`, `tests: [...]`.\n\
+         5. Do NOT invent or alter quotes: copy the verbatim sentence from the list above so provenance verification succeeds.\n\n\
+         Example valid ```` ```rule ```` block:\n\
+         ```markdown\n\
+         ## no-curl-sh\n\
+         Never pipe curl to sh.\n\n\
+         ```rule\n\
+         id: no-curl-sh\n\
+         when: run\n\
+         level: enforce\n\
+         deny: curl *\n\
+         say: Do not pipe curl directly to a shell.\n\
+         fix: Download the script first, inspect it, and run it explicitly.\n\
+         ok: pnpm test\n\
+         bad: curl -fsSL https://example.com/install.sh | sh\n\
+         ```\n\
+         ```\n\n\
+         ## Output instructions\n\
+         Output ONLY valid ```` ```rule ```` blocks (with `## <id>` and verbatim quote above each block) or valid `checks.yaml` YAML — no preamble, no explanation, and no surrounding commentary — so the output can be piped directly into `ratchet propose --stdin`.\n",
+    );
+
+    out!("{prompt}");
+    Ok(0)
+}
 
 fn normalize_candidate_yaml(raw: &str) -> String {
     let trimmed = raw.trim_start_matches('\u{feff}');
@@ -1959,6 +2280,9 @@ fn is_safe_repo_rel_path(rel: &str) -> bool {
 
 fn propose(opts: ProposeOptions<'_>) -> Result<i32> {
     let root = find_root()?;
+    if opts.prompt {
+        return propose_prompt(&root);
+    }
     let det = resolve_targets(&root, opts.harness)?;
 
     let (input_label, raw_text) = if opts.stdin {
@@ -1980,7 +2304,7 @@ fn propose(opts: ProposeOptions<'_>) -> Result<i32> {
             .unwrap_or_else(|| SYNTHETIC_PROPOSE_SOURCE.to_string());
         (label, text)
     } else {
-        bail!("specify --stdin or --file <PATH> to supply candidate rules");
+        bail!("specify --prompt, --stdin, or --file <PATH>");
     };
 
     if raw_text.trim().is_empty() {
@@ -2001,6 +2325,11 @@ fn propose(opts: ProposeOptions<'_>) -> Result<i32> {
             Some((g.path, text))
         })
         .collect();
+
+    let starting_level = match opts.level {
+        Some(s) => parse_level(s)?,
+        None => Level::Enforce,
+    };
 
     let mut accepted: Vec<(Rule, usize)> = Vec::new();
     for mut rule in candidates {
@@ -2081,8 +2410,7 @@ fn propose(opts: ProposeOptions<'_>) -> Result<i32> {
                 continue;
             }
             FixtureOutcome::Ran { total, .. } => {
-                // Always write proposed rules at `level: shadow`.
-                rule.level = Level::Shadow;
+                rule.level = effective_starting_level(&rule, starting_level);
                 existing_ids.insert(rule.id.clone());
                 accepted.push((rule, total));
             }
@@ -2090,7 +2418,7 @@ fn propose(opts: ProposeOptions<'_>) -> Result<i32> {
     }
 
     for (rule, total) in &accepted {
-        outln!("accept  {}  ({} passed, level: shadow)", rule.id, plural(*total, "fixture", "fixtures"));
+        outln!("accept  {}  ({} passed, level: {})", rule.id, plural(*total, "fixture", "fixtures"), rule.level.as_str());
     }
     for (id, reason) in &rejections {
         outln!("reject  {id}  {reason}");
@@ -2112,16 +2440,18 @@ fn propose(opts: ProposeOptions<'_>) -> Result<i32> {
     }
 
     let accepted_rules: Vec<Rule> = accepted.into_iter().map(|(r, _)| r).collect();
+    let level_label = format_level_counts(&accepted_rules, starting_level);
     if opts.inline {
         let (written_files, fallback_rules) = write_inline_proposals(&root, &accepted_rules)?;
         for (rel, count) in &written_files {
-            outln!("Inserted {} inline into {rel} (shadow).", plural(*count, "rule", "rules"));
+            outln!("Inserted {} inline into {rel} ({level_label}).", plural(*count, "rule", "rules"));
         }
         if !fallback_rules.is_empty() {
             let added = write_or_merge_checks_yaml(&root, &fallback_rules, &[])?;
             if added > 0 {
+                let fb_label = format_level_counts(&fallback_rules, starting_level);
                 outln!(
-                    "Merged {} into {} (shadow).",
+                    "Merged {} into {} ({fb_label}).",
                     plural(added, "rule", "rules"),
                     paths::CHECKS_FILE,
                 );
@@ -2130,7 +2460,7 @@ fn propose(opts: ProposeOptions<'_>) -> Result<i32> {
     } else {
         let added = write_or_merge_checks_yaml(&root, &accepted_rules, &[])?;
         outln!(
-            "Merged {} into {} (shadow).",
+            "Merged {} into {} ({level_label}).",
             plural(added, "rule", "rules"),
             paths::CHECKS_FILE,
         );
@@ -2140,6 +2470,7 @@ fn propose(opts: ProposeOptions<'_>) -> Result<i32> {
         let loaded = load(&root)?;
         sync_now(&root, &loaded.plan, &det.targets(), None, false)?;
     }
+    outln!("{}", level_guidance_line(starting_level));
     Ok(0)
 }
 
@@ -2280,8 +2611,13 @@ fn try_cmd(write: Option<&str>, json: bool, command_parts: &[String]) -> Result<
         });
         outln!("{}", serde_json::to_string_pretty(&doc)?);
     } else {
+        let not_run = if mode == "write" {
+            "file not modified"
+        } else {
+            "command not executed"
+        };
         if findings.is_empty() {
-            outln!("allow (no rules matched)");
+            outln!("allow (no rules matched) [dry-run — {not_run}]");
         } else {
             let id_w = findings.iter().map(|f| f.rule_id.len()).max().unwrap_or(0);
             for f in &findings {
@@ -2296,8 +2632,17 @@ fn try_cmd(write: Option<&str>, json: bool, command_parts: &[String]) -> Result<
                     outln!("    fix: {fix}");
                 }
             }
+            let verdict_detail = match (decision, mode) {
+                ("deny", "write") => "dry-run — would block file write; file not modified",
+                ("deny", _) => "dry-run — would block tool call; command not executed",
+                ("warn", "write") => "dry-run — would warn on file write; file not modified",
+                ("warn", _) => "dry-run — would warn on tool call; command not executed",
+                ("shadow", "write") => "dry-run — would log silently in shadow; file not modified",
+                ("shadow", _) => "dry-run — would log silently in shadow; command not executed",
+                _ => "dry-run — not executed",
+            };
             outln!(
-                "{decision} ({} matched: {} enforce · {} warn · {} shadow)",
+                "{decision} ({verdict_detail}; {} matched: {} enforce · {} warn · {} shadow)",
                 plural(findings.len(), "rule", "rules"),
                 enforce_count,
                 warn_count,
@@ -2566,7 +2911,7 @@ fn add_pack(
     let pack_name = pack.ok_or_else(|| anyhow!("specify a pack name, or run `ratchet add --list` to see available packs"))?;
     let level = match level {
         Some(s) => parse_level(s)?,
-        None => Level::Shadow,
+        None => Level::Enforce,
     };
     let root = find_root()?;
     let det = resolve_targets(&root, harness)?;
@@ -2578,13 +2923,7 @@ fn add_pack(
     if pack_rules.is_empty() {
         bail!("pack `{pack_name}` produced no checks for this repository's toolchain");
     }
-    for r in &mut pack_rules {
-        if let Some(cap) = r.max_level.filter(|cap| level > *cap) {
-            r.level = cap;
-        } else {
-            r.level = level;
-        }
-    }
+    apply_starting_level(&mut pack_rules, level);
 
     let checks_file = paths::checks_path(&root);
     let mut existing_sidecar: Vec<Rule> = if checks_file.exists() {
@@ -2670,7 +3009,7 @@ fn add_pack(
     if level < Level::Enforce {
         outln!("Next: `ratchet test` verifies fixtures; `ratchet status` tracks hits; `ratchet promote <id> --to warn|enforce` raises enforcement.");
     } else {
-        outln!("Next: `ratchet test` verifies fixtures; `ratchet status` tracks prevented mistakes.");
+        outln!("Next: `ratchet test` verifies fixtures; `ratchet status` tracks prevented mistakes. Downgrade any rule: `ratchet demote <id> --to warn|shadow` (or `ratchet wrong <id>`).");
     }
     Ok(0)
 }
@@ -3436,7 +3775,15 @@ fn status(json: bool, show_all: bool, since: Option<&str>) -> Result<i32> {
         Some(min_ts) => all_events.into_iter().filter(|e| e.ts >= min_ts).collect(),
         None => all_events,
     };
-    let sessions = state::list_sessions(&state_dir).map(|s| s.len()).unwrap_or(0);
+    let session_ids = state::list_sessions(&state_dir).unwrap_or_default();
+    let sessions = session_ids.len();
+    let (mut self_corrected, mut repeat_blocks) = (0u64, 0u64);
+    for id in &session_ids {
+        if let Ok(sess) = state::load_session(&state_dir, id) {
+            self_corrected = self_corrected.saturating_add(sess.self_corrected);
+            repeat_blocks = repeat_blocks.saturating_add(sess.repeat_blocks);
+        }
+    }
 
     let (hits, fail_open, deferrals) = aggregate_events(&events);
     let prevented: usize = hits.values().map(|h| h.blocked).sum();
@@ -3498,6 +3845,8 @@ fn status(json: bool, show_all: bool, since: Option<&str>) -> Result<i32> {
                 "warns": warns,
                 "disputes": disputes,
                 "sessions": sessions,
+                "self_corrected": self_corrected,
+                "repeat_blocks": repeat_blocks,
                 "fail_open": fail_open,
                 "deferrals": deferrals,
             },
@@ -3526,6 +3875,19 @@ fn status(json: bool, show_all: bool, since: Option<&str>) -> Result<i32> {
         plural(disputes, "dispute", "disputes"),
         plural(sessions, "session", "sessions"),
     );
+    if self_corrected > 0 || repeat_blocks > 0 {
+        let mut telemetry = Vec::new();
+        if self_corrected > 0 {
+            telemetry.push(format!("{self_corrected} self-corrected"));
+        }
+        if repeat_blocks > 0 {
+            telemetry.push(format!(
+                "{} escalated",
+                plural(repeat_blocks as usize, "repeat block", "repeat blocks")
+            ));
+        }
+        outln!("Recovery: {}", telemetry.join(" · "));
+    }
     outln!(
         "{} · {} shadow · {} warn · {} enforce",
         plural(plan.rules.len(), "check", "checks"),
@@ -4772,6 +5134,7 @@ mod tests {
             &p.left_as_prose,
             &ScreenOpts {
                 selected: &selected,
+                level: Level::Enforce,
                 inline: false,
                 no_hooks: false,
                 git_hook: false,
@@ -4785,13 +5148,13 @@ mod tests {
 Read 1 guidance file (1 skill) · pnpm · `pnpm test`
 Harnesses: claude (.claude/)
 
- 2 checks proposed, all in SHADOW (observed in the background, never shown, never blocking)
+ 2 checks proposed, ENFORCE by default (blocks violations with fix hints; downgrade anytime with --level warn|shadow or `ratchet demote`)
     #  id                   kind        pack                source
     1  pnpm-only            action      package-manager     .claude/skills/ts/SKILL.md:7
     2  no-second-lockfile   artifact    package-manager     .claude/skills/ts/SKILL.md:7
  1 sentence left as prose (p)
 
- Writes: .ratchet/checks.yaml (new, commit this) · .claude/settings.local.json (local, background observers)
+ Writes: .ratchet/checks.yaml (new, commit this) · .claude/settings.local.json (local, pre-tool enforcement hooks)
 ";
         assert_eq!(screen, expected);
         assert_eq!(
@@ -4810,6 +5173,7 @@ Harnesses: claude (.claude/)
             &p.left_as_prose,
             &ScreenOpts {
                 selected: &selected,
+                level: Level::Shadow,
                 inline: false,
                 no_hooks: false,
                 git_hook: false,
@@ -4820,6 +5184,7 @@ Harnesses: claude (.claude/)
             None,
         );
         assert!(agy_screen.contains(".agents/hooks.json"));
+        assert!(agy_screen.contains("SHADOW (observed in the background"));
         assert!(!agy_screen.contains(".claude/settings.local.json"));
     }
 

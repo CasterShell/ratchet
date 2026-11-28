@@ -30,6 +30,10 @@ pub const BREAKER_DISABLE_SESSIONS: u32 = 3;
 pub const MAX_CHANGED_FILES_AT_STOP: usize = 200;
 /// One state append is at most this many bytes (single O_APPEND write).
 pub const MAX_APPEND_BYTES: usize = 4096;
+/// Maximum number of `(rule_id, subject)` deny entries tracked per session.
+pub const MAX_RECENT_DENIES: usize = 32;
+/// Maximum byte length of a normalized deny subject stored in session state.
+pub const MAX_DENY_SUBJECT_BYTES: usize = 160;
 
 // ---------------------------------------------------------------------------
 // Rules
@@ -1257,6 +1261,39 @@ pub struct StopRecord {
     pub block_keys: Vec<String>,
 }
 
+/// Normalizes a deny subject (command text or repo-relative path) into a
+/// compact, deterministic key for repeat-deny tracking.
+pub fn normalize_deny_subject(subject: &str) -> String {
+    let collapsed: String = subject.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut s = collapsed.as_str();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    if s.len() <= MAX_DENY_SUBJECT_BYTES {
+        return s.to_owned();
+    }
+    let mut end = MAX_DENY_SUBJECT_BYTES;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+/// Compact per-`(rule_id, subject)` deny counter kept in `SessionState`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RecentDeny {
+    pub rule_id: String,
+    pub subject: String,
+    /// Tool kind (`"bash"` or `"write"`).
+    #[serde(default)]
+    pub tool_kind: String,
+    pub count: u32,
+    /// True until a subsequent allowed tool call of the same `tool_kind`
+    /// marks this rule as self-corrected.
+    #[serde(default)]
+    pub pending_correction: bool,
+}
+
 /// One line of `sessions/<session-id>.jsonl`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1269,16 +1306,51 @@ pub enum SessionEntry {
     Warned { key: String },
     /// The session base was moved (rebase, reset, pull).
     Rebase { base: String, ts: u64 },
+    /// A PreToolUse enforce deny recorded for anti-retry-loop escalation and
+    /// self-correction telemetry.
+    Deny {
+        rule_id: String,
+        subject: String,
+        #[serde(default)]
+        tool_kind: String,
+        #[serde(default)]
+        ts: u64,
+    },
+    /// Marks pending denied rules of `tool_kind` as self-corrected after a
+    /// subsequent allowed tool call of the same kind.
+    SelfCorrected {
+        #[serde(default)]
+        tool_kind: String,
+        #[serde(default)]
+        ts: u64,
+    },
 }
 
 /// A session file folded into its current state.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SessionState {
+    #[serde(default)]
     pub record: Option<SessionRecord>,
+    #[serde(default)]
     pub evidence: Vec<TestEvidence>,
+    #[serde(default)]
     pub stops: Vec<StopRecord>,
+    #[serde(default)]
     pub warned: BTreeSet<String>,
+    #[serde(default)]
     pub blocked_keys: BTreeSet<String>,
+    /// Bounded (at most `MAX_RECENT_DENIES`) recent `(rule_id, subject)` deny
+    /// entries tracking repeat attempts and pending self-corrections.
+    #[serde(default)]
+    pub recent_denies: Vec<RecentDeny>,
+    /// Count of times an agent retried an already-denied `(rule_id, subject)`
+    /// in this session.
+    #[serde(default)]
+    pub repeat_blocks: u64,
+    /// Count of pending denied rules followed by an allowed tool call of the
+    /// same kind in this session (counted once per pending deny).
+    #[serde(default)]
+    pub self_corrected: u64,
 }
 
 impl SessionState {
@@ -1309,9 +1381,84 @@ impl SessionState {
                         r.base = base;
                     }
                 }
+                SessionEntry::Deny { rule_id, subject, tool_kind, .. } => {
+                    s.record_deny(&rule_id, &subject, &tool_kind);
+                }
+                SessionEntry::SelfCorrected { tool_kind, .. } => {
+                    s.mark_self_corrected(&tool_kind);
+                }
             }
         }
         s
+    }
+
+    /// Records a deny for `(rule_id, subject)` and returns the new 1-based
+    /// attempt count (`1` on first deny, `2+` on retries). Caps `recent_denies`
+    /// at `MAX_RECENT_DENIES` (evicting the oldest entry).
+    pub fn record_deny(&mut self, rule_id: &str, subject: &str, tool_kind: &str) -> u32 {
+        let norm = normalize_deny_subject(subject);
+        if let Some(pos) = self
+            .recent_denies
+            .iter()
+            .position(|d| d.rule_id == rule_id && d.subject == norm)
+        {
+            let mut entry = self.recent_denies.remove(pos);
+            entry.count = entry.count.saturating_add(1);
+            entry.pending_correction = true;
+            if !tool_kind.is_empty() {
+                entry.tool_kind = tool_kind.to_owned();
+            }
+            let count = entry.count;
+            self.recent_denies.push(entry);
+            self.repeat_blocks = self.repeat_blocks.saturating_add(1);
+            return count;
+        }
+        self.recent_denies.push(RecentDeny {
+            rule_id: rule_id.to_owned(),
+            subject: norm,
+            tool_kind: tool_kind.to_owned(),
+            count: 1,
+            pending_correction: true,
+        });
+        if self.recent_denies.len() > MAX_RECENT_DENIES {
+            self.recent_denies.remove(0);
+        }
+        1
+    }
+
+    /// Current recorded deny count for `(rule_id, subject)` in this session.
+    pub fn deny_count(&self, rule_id: &str, subject: &str) -> u32 {
+        let norm = normalize_deny_subject(subject);
+        self.recent_denies
+            .iter()
+            .find(|d| d.rule_id == rule_id && d.subject == norm)
+            .map(|d| d.count)
+            .unwrap_or(0)
+    }
+
+    /// True when at least one denied rule of `tool_kind` is awaiting self-correction.
+    pub fn has_pending_correction(&self, tool_kind: &str) -> bool {
+        self.recent_denies.iter().any(|d| {
+            d.pending_correction
+                && (tool_kind.is_empty() || d.tool_kind.is_empty() || d.tool_kind == tool_kind)
+        })
+    }
+
+    /// Marks pending denied rules matching `tool_kind` as self-corrected once,
+    /// incrementing `self_corrected` by the number of distinct rules cleared.
+    pub fn mark_self_corrected(&mut self, tool_kind: &str) -> u64 {
+        let mut cleared: BTreeSet<String> = BTreeSet::new();
+        for entry in &mut self.recent_denies {
+            if entry.pending_correction
+                && (tool_kind.is_empty() || entry.tool_kind.is_empty() || entry.tool_kind == tool_kind)
+            {
+                entry.pending_correction = false;
+                cleared.insert(entry.rule_id.clone());
+            }
+        }
+        let delta = cleared.len() as u64;
+        self.self_corrected = self.self_corrected.saturating_add(delta);
+        delta
     }
 
     /// Digest recorded by the latest Stop, if any.

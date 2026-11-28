@@ -33,9 +33,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{anyhow, Context, Result};
+use regex::Regex;
 use ratchet_core::skill::{
     BlockKind, BlockRule, Code, Compiled, Diagnostic, Pos, ProseLine, Scenario, Severity, SkillFile, MAX_SKILL_BYTES,
     ROOT_FILES, RULE_INFO, SCENARIO_INFO, SKILL_FILE_NAME,
@@ -1261,7 +1262,7 @@ struct PerFileResult {
     rules: usize,
     examples: usize,
     always_loaded_tokens: usize,
-    pm_stance: PmStance,
+    stances: ToolchainStances,
     paragraphs: Vec<(u32, String)>,
 }
 
@@ -1308,7 +1309,7 @@ fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>) -> PerF
     diagnostics.extend(stale_references_with_prose(file, &prose_lines, cached));
     diagnostics.extend(check_broken_links_with_prose(file, &prose_lines, cached.inner));
 
-    let pm_stance = extract_pm_stance_from_prose(&file.file.path, &prose_lines);
+    let stances = extract_toolchain_stances_from_prose(&file.file.path, &prose_lines);
     let paragraphs = prose_paragraphs_from_prose(&prose_lines);
 
     PerFileResult {
@@ -1317,7 +1318,7 @@ fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>) -> PerF
         rules,
         examples,
         always_loaded_tokens,
-        pm_stance,
+        stances,
         paragraphs,
     }
 }
@@ -1373,7 +1374,7 @@ pub fn lint(input: &LintInput, facts: &dyn RepoFacts, strict: bool) -> LintRepor
         input.files.iter().map(|file| lint_one_file(file, sidecar_for(file), &cached)).collect()
     };
 
-    let mut stances_by_ptr: BTreeMap<usize, &PmStance> = BTreeMap::new();
+    let mut stances_by_ptr: BTreeMap<usize, &ToolchainStances> = BTreeMap::new();
     let mut paras_by_ptr: BTreeMap<usize, &[(u32, String)]> = BTreeMap::new();
     for (file, res) in input.files.iter().zip(per_file.iter()) {
         summary.always_loaded_tokens += res.always_loaded_tokens;
@@ -1382,7 +1383,7 @@ pub fn lint(input: &LintInput, facts: &dyn RepoFacts, strict: bool) -> LintRepor
         diagnostics.extend(res.diagnostics.iter().cloned());
         enforceable_w102.extend(res.enforceable_w102.iter().cloned());
         let ptr = file as *const LintFile as usize;
-        stances_by_ptr.insert(ptr, &res.pm_stance);
+        stances_by_ptr.insert(ptr, &res.stances);
         paras_by_ptr.insert(ptr, &res.paragraphs);
     }
 
@@ -1717,28 +1718,95 @@ fn scopes_meet(a: &Rule, b: &Rule) -> bool {
     a.scope.paths.is_empty() || b.scope.paths.is_empty() || set(a) == set(b)
 }
 
-/// E005: an `ok` example of one rule that another rule of the same `when`
-/// catches. Checked across every block rule of a repository and its
-/// checks.yaml action/line rules; `when: finish` rules are not compared;
-/// `when: commit` rules only when their `in` globs are equal or one of
-/// them has none.
+/// English prose verbs that open advice sentences in `fix:` rather than shell commands.
+const PROSE_FIX_LEADS: &[&str] = &[
+    "use", "run", "try", "pass", "add", "remove", "delete", "avoid", "never", "always",
+    "do", "don't", "please", "replace", "switch", "instead", "prefer", "check", "commit",
+    "push", "fix", "edit", "update", "keep", "let", "make", "write", "read", "create",
+];
+
+/// Returns the trimmed shell command when a `fix:` string is a concrete command
+/// (rather than English prose advice or an uninstantiated `{{...}}` template).
+fn concrete_fix_command(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains("{{") || trimmed.contains("}}") {
+        return None;
+    }
+    let cmd = trimmed
+        .strip_prefix('`')
+        .and_then(|s| s.strip_suffix('`'))
+        .filter(|s| !s.contains('`'))
+        .unwrap_or(trimmed)
+        .trim();
+    if cmd.is_empty() || cmd.contains('`') || cmd.ends_with(['!', '?']) {
+        return None;
+    }
+    if let Some(before_dot) = cmd.strip_suffix('.') {
+        if before_dot.chars().next_back().is_some_and(|c| c.is_ascii_alphabetic() || c == ')') {
+            return None;
+        }
+    }
+    let parsed = ratchet_shell::parse(cmd);
+    let first = parsed.first()?;
+    let prog = first.program.as_str();
+    if prog.is_empty() || prog.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+        return None;
+    }
+    if PROSE_FIX_LEADS.contains(&prog) {
+        return None;
+    }
+    Some(cmd)
+}
+
+/// Position of a key's value inside a rule block, falling back to `block_pos`.
+fn block_entry_pos(file: &SkillFile, rule: &BlockRule, key: &str) -> Pos {
+    let line = rule_line(rule);
+    file.blocks
+        .iter()
+        .find(|b| b.open_line == line)
+        .and_then(|b| b.first(key))
+        .map(|e| e.value_pos)
+        .unwrap_or_else(|| block_pos(file, rule))
+}
+
+/// E005: concrete contradictions between rules of one repository (and its
+/// checks.yaml):
+/// - an `ok` example of one rule caught by another rule of the same shape;
+/// - a concrete `fix:` command of a `when: run` rule caught by another
+///   `when: run` rule;
+/// - a command explicitly required by a `when: finish` freshness rule that is
+///   denied by a `when: run` rule.
+/// `when: commit` rules are compared only when their `in` globs are equal or
+/// one of them has none.
 pub fn check_conflicts(input: &LintInput) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     for group in groups(input) {
         // (rule, where it is defined, its shape)
         let mut catchers: Vec<(&Rule, String, Shape)> = Vec::new();
+        // (rule, diag_file, default_pos, fix_pos, require_pos, place)
+        let mut all_rules: Vec<(&Rule, &str, Pos, Pos, Pos, String)> = Vec::new();
+
         for rule in group.sidecar {
+            let place = paths::CHECKS_FILE.to_owned();
             if let Some(shape) = shape(rule) {
-                catchers.push((rule, paths::CHECKS_FILE.to_owned(), shape));
+                catchers.push((rule, place.clone(), shape));
             }
+            all_rules.push((rule, paths::CHECKS_FILE, Pos::new(1, 1), Pos::new(1, 1), Pos::new(1, 1), place));
         }
         for file in &group.files {
             for rule in &file.compiled.rules {
+                let place = format!("{}:{}", file.file.path, rule_line(rule));
                 if let Some(shape) = shape(&rule.rule) {
-                    catchers.push((&rule.rule, format!("{}:{}", file.file.path, rule_line(rule)), shape));
+                    catchers.push((&rule.rule, place.clone(), shape));
                 }
+                let bpos = block_pos(&file.file, rule);
+                let fix_pos = block_entry_pos(&file.file, rule, "fix");
+                let req_pos = block_entry_pos(&file.file, rule, "require");
+                all_rules.push((&rule.rule, &file.file.path, bpos, fix_pos, req_pos, place));
             }
         }
+
+        // 1. `ok` examples against other rules of the same shape.
         for file in &group.files {
             for rule in &file.compiled.rules {
                 let Some(own) = shape(&rule.rule) else { continue };
@@ -1764,6 +1832,58 @@ pub fn check_conflicts(input: &LintInput) -> Vec<Diagnostic> {
                                     pos,
                                     format!("`ok` example of `{id}` is caught by `{}` ({place}): {}", other.id, probe.label),
                                 )
+                                .with_rule(id),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Concrete `fix:` commands (`when: run` vs `when: run`) and
+        //    `when: finish` required commands (`when: finish` vs `when: run`).
+        for &(rule, diag_file, _bpos, fix_pos, req_pos, ref here) in &all_rules {
+            let id = rule.id.as_str();
+            if shape(rule) == Some(Shape::Command) {
+                if let Some(fix_cmd) = rule.fix.as_deref().and_then(concrete_fix_command) {
+                    for (other, place, other_shape) in &catchers {
+                        if *other_shape != Shape::Command || other.id == id || place == here {
+                            continue;
+                        }
+                        if example_hit(other, fix_cmd) == Some(true) {
+                            out.push(
+                                Diagnostic::new(
+                                    Code::E005,
+                                    diag_file,
+                                    fix_pos,
+                                    format!("`fix` command of `{id}` is caught by `{}` ({place}): {}", other.id, clip(fix_cmd, 100)),
+                                )
+                                .with_hint("update `fix:` or narrow one of the two rules")
+                                .with_rule(id),
+                            );
+                        }
+                    }
+                }
+            }
+            if let RuleSpec::Freshness(fresh) = &rule.spec {
+                for cmd in &fresh.commands {
+                    let trimmed = cmd.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    for (other, place, other_shape) in &catchers {
+                        if *other_shape != Shape::Command || other.id == id || place == here {
+                            continue;
+                        }
+                        if example_hit(other, trimmed) == Some(true) {
+                            out.push(
+                                Diagnostic::new(
+                                    Code::E005,
+                                    diag_file,
+                                    req_pos,
+                                    format!("required command of `{id}` is denied by `{}` ({place}): {}", other.id, clip(trimmed, 100)),
+                                )
+                                .with_hint("align the `require:` command with the `when: run` rule, or narrow the deny rule")
                                 .with_rule(id),
                             );
                         }
@@ -2874,117 +2994,420 @@ fn check_broken_links_with_prose(file: &LintFile, prose: &[ProseLine], facts: &d
 }
 
 // ---------------------------------------------------------------------------
-// W106: cross-file contradictions
+// W106: cross-file and repo-marker toolchain contradictions
 // ---------------------------------------------------------------------------
 
-const JS_PMS: [&str; 4] = ["pnpm", "yarn", "bun", "npm"];
-
-struct PmPatterns {
-    pm: &'static str,
-    use_pats: [&'static str; 2],
-    neg_pats: [&'static str; 12],
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ToolDomain {
+    JsPackageManager,
+    PyPackageManager,
+    PyTestRunner,
+    PyLinter,
+    JsLinter,
+    JsTestRunner,
 }
 
-const PM_PATTERNS: [PmPatterns; 4] = [
-    PmPatterns {
-        pm: "pnpm",
-        use_pats: ["use pnpm", "use `pnpm`"],
-        neg_pats: [
-            "never use pnpm", "never use `pnpm`", "not use pnpm", "not use `pnpm`",
-            "don't use pnpm", "don't use `pnpm`", "never run pnpm", "never run `pnpm`",
-            "not run pnpm", "not run `pnpm`", "don't run pnpm", "don't run `pnpm`",
-        ],
-    },
-    PmPatterns {
-        pm: "yarn",
-        use_pats: ["use yarn", "use `yarn`"],
-        neg_pats: [
-            "never use yarn", "never use `yarn`", "not use yarn", "not use `yarn`",
-            "don't use yarn", "don't use `yarn`", "never run yarn", "never run `yarn`",
-            "not run yarn", "not run `yarn`", "don't run yarn", "don't run `yarn`",
-        ],
-    },
-    PmPatterns {
-        pm: "bun",
-        use_pats: ["use bun", "use `bun`"],
-        neg_pats: [
-            "never use bun", "never use `bun`", "not use bun", "not use `bun`",
-            "don't use bun", "don't use `bun`", "never run bun", "never run `bun`",
-            "not run bun", "not run `bun`", "don't run bun", "don't run `bun`",
-        ],
-    },
-    PmPatterns {
-        pm: "npm",
-        use_pats: ["use npm", "use `npm`"],
-        neg_pats: [
-            "never use npm", "never use `npm`", "not use npm", "not use `npm`",
-            "don't use npm", "don't use `npm`", "never run npm", "never run `npm`",
-            "not run npm", "not run `npm`", "don't run npm", "don't run `npm`",
-        ],
-    },
+impl ToolDomain {
+    const ALL: [ToolDomain; 6] = [
+        ToolDomain::JsPackageManager,
+        ToolDomain::PyPackageManager,
+        ToolDomain::PyTestRunner,
+        ToolDomain::PyLinter,
+        ToolDomain::JsLinter,
+        ToolDomain::JsTestRunner,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            ToolDomain::JsPackageManager => "package manager",
+            ToolDomain::PyPackageManager => "Python package manager",
+            ToolDomain::PyTestRunner => "Python test runner",
+            ToolDomain::PyLinter => "Python linter",
+            ToolDomain::JsLinter => "JS linter",
+            ToolDomain::JsTestRunner => "JS test runner",
+        }
+    }
+
+    fn marker_kind(self) -> &'static str {
+        match self {
+            ToolDomain::JsPackageManager | ToolDomain::PyPackageManager => "lockfile",
+            ToolDomain::PyTestRunner | ToolDomain::PyLinter | ToolDomain::JsLinter | ToolDomain::JsTestRunner => "config",
+        }
+    }
+
+    fn markers(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            ToolDomain::JsPackageManager => &[
+                ("pnpm-lock.yaml", "pnpm"),
+                ("yarn.lock", "yarn"),
+                ("bun.lockb", "bun"),
+                ("bun.lock", "bun"),
+                ("package-lock.json", "npm"),
+            ],
+            ToolDomain::PyPackageManager => &[
+                ("uv.lock", "uv"),
+                ("poetry.lock", "poetry"),
+                ("Pipfile.lock", "pipenv"),
+            ],
+            ToolDomain::PyTestRunner => &[
+                ("pytest.ini", "pytest"),
+                (".pytest.ini", "pytest"),
+                ("conftest.py", "pytest"),
+            ],
+            ToolDomain::PyLinter => &[
+                ("ruff.toml", "ruff"),
+                (".ruff.toml", "ruff"),
+                (".flake8", "flake8"),
+            ],
+            ToolDomain::JsLinter => &[
+                ("biome.json", "biome"),
+                ("biome.jsonc", "biome"),
+                ("eslint.config.js", "eslint"),
+                ("eslint.config.mjs", "eslint"),
+                ("eslint.config.cjs", "eslint"),
+                ("eslint.config.ts", "eslint"),
+                (".eslintrc", "eslint"),
+                (".eslintrc.js", "eslint"),
+                (".eslintrc.cjs", "eslint"),
+                (".eslintrc.json", "eslint"),
+                (".eslintrc.yml", "eslint"),
+                (".eslintrc.yaml", "eslint"),
+            ],
+            ToolDomain::JsTestRunner => &[
+                ("vitest.config.ts", "vitest"),
+                ("vitest.config.js", "vitest"),
+                ("vitest.config.mts", "vitest"),
+                ("vitest.config.mjs", "vitest"),
+                ("jest.config.ts", "jest"),
+                ("jest.config.js", "jest"),
+                ("jest.config.cjs", "jest"),
+                ("jest.config.mjs", "jest"),
+                ("jest.config.json", "jest"),
+            ],
+        }
+    }
+}
+
+fn canonical_tool(raw: &str) -> Option<(ToolDomain, &'static str)> {
+    match raw.to_ascii_lowercase().as_str() {
+        "pnpm" => Some((ToolDomain::JsPackageManager, "pnpm")),
+        "yarn" => Some((ToolDomain::JsPackageManager, "yarn")),
+        "bun" => Some((ToolDomain::JsPackageManager, "bun")),
+        "npm" => Some((ToolDomain::JsPackageManager, "npm")),
+        "uv" => Some((ToolDomain::PyPackageManager, "uv")),
+        "poetry" => Some((ToolDomain::PyPackageManager, "poetry")),
+        "pipenv" => Some((ToolDomain::PyPackageManager, "pipenv")),
+        "pip" => Some((ToolDomain::PyPackageManager, "pip")),
+        "pytest" => Some((ToolDomain::PyTestRunner, "pytest")),
+        "unittest" => Some((ToolDomain::PyTestRunner, "unittest")),
+        "ruff" => Some((ToolDomain::PyLinter, "ruff")),
+        "flake8" => Some((ToolDomain::PyLinter, "flake8")),
+        "biome" => Some((ToolDomain::JsLinter, "biome")),
+        "eslint" => Some((ToolDomain::JsLinter, "eslint")),
+        "vitest" => Some((ToolDomain::JsTestRunner, "vitest")),
+        "jest" => Some((ToolDomain::JsTestRunner, "jest")),
+        _ => None,
+    }
+}
+
+/// Fast SIMD pre-filter: skips 99%+ of prose lines with zero allocations.
+fn tool_mention_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:pnpm|yarn|bun|npm|uv|poetry|pipenv|pip|pytest|unittest|ruff|flake8|biome|eslint|vitest|jest)\b")
+            .expect("valid tool mention regex")
+    })
+}
+
+/// Explicit prohibitions: "never use X", "do not run X", "don't use X",
+/// "must not use X", "should not use X", "avoid using X".
+fn neg_stance_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:(?:never|do\s+not|don't|must\s+not|mustn't|should\s+not|shouldn't)\s+(?:ever\s+)?(?:use|run)|avoid\s+(?:using|running))\s+(?:`(?P<bt>pnpm|yarn|bun|npm|uv|poetry|pipenv|pip|pytest|unittest|ruff|flake8|biome|eslint|vitest|jest)`|\*\*(?P<bold>pnpm|yarn|bun|npm|uv|poetry|pipenv|pip|pytest|unittest|ruff|flake8|biome|eslint|vitest|jest)\*\*|(?P<bare>pnpm|yarn|bun|npm|uv|poetry|pipenv|pip|pytest|unittest|ruff|flake8|biome|eslint|vitest|jest))",
+        )
+        .expect("valid negative stance regex")
+    })
+}
+
+/// Positive prescriptive verbs: "use X", "prefer X" (strictly filtered by
+/// clause-lead, negation, condition, quotation, and boundary guards).
+fn pos_stance_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?P<verb>use|prefer)\s+(?:`(?P<bt>pnpm|yarn|bun|npm|uv|poetry|pipenv|pip|pytest|unittest|ruff|flake8|biome|eslint|vitest|jest)`|\*\*(?P<bold>pnpm|yarn|bun|npm|uv|poetry|pipenv|pip|pytest|unittest|ruff|flake8|biome|eslint|vitest|jest)\*\*|(?P<bare>pnpm|yarn|bun|npm|uv|poetry|pipenv|pip|pytest|unittest|ruff|flake8|biome|eslint|vitest|jest))",
+        )
+        .expect("valid positive stance regex")
+    })
+}
+
+/// Comparative continuation right after `prefer <tool>`: `over`, `to`, `instead of`, `rather than`.
+fn prefer_over_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^\s+(?:over|to|instead\s+of|rather\s+than)\b").expect("valid prefer-over regex"))
+}
+
+const STANCE_CONDITIONS: &[&str] = &[
+    "if", "when", "whenever", "unless", "whether", "while", "although", "though",
+    "because", "since", "where", "until", "before", "after", "assuming", "suppose",
+    "that", "which", "who",
 ];
 
-struct PmStance {
-    /// Positive preference: `(pm, line, col)` e.g. "Always use pnpm".
+const STANCE_NEGATIONS: &[&str] = &[
+    "never", "not", "don't", "doesn't", "didn't", "mustn't", "shouldn't",
+    "can't", "cannot", "won't", "avoid", "stop", "without", "no",
+];
+
+const STANCE_HEDGES: &[&str] = &[
+    "to", "can", "could", "may", "might", "would", "will", "used", "want", "need",
+    "like", "try", "some", "legacy", "old", "previously", "formerly", "optionally",
+];
+
+const STANCE_PRESCRIPTIVE_LEADS: &[&str] = &[
+    "always", "must", "should", "shall", "please", "strictly", "exclusively", "only",
+];
+
+const STANCE_ILLUSTRATIVE: &[&str] = &["e.g.", "for example", "for instance", "such as", "example:"];
+
+/// Strict trailing boundary for bare tool tokens: rejects `pipenv` as `pip`,
+/// `uvicorn` as `uv`, `pytest-cov` as `pytest`, `jest.mock` as `jest`,
+/// `eslint/rule` as `eslint`.
+fn bare_tool_boundary_ok(text: &str, end: usize) -> bool {
+    let rest = &text[end..];
+    let Some(next) = rest.chars().next() else {
+        return true;
+    };
+    if next.is_ascii_alphanumeric() || matches!(next, '_' | '-' | '/') {
+        return false;
+    }
+    if next == '.' {
+        return !rest[1..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+    }
+    true
+}
+
+fn in_quotes(before: &str) -> bool {
+    before.chars().filter(|c| matches!(c, '"' | '\u{201c}' | '\u{201d}')).count() % 2 == 1
+}
+
+/// Substring of `sentence[..at]` after the last clause delimiter.
+fn stance_clause_before(sentence: &str, at: usize) -> &str {
+    let before = &sentence[..at];
+    let start = before
+        .rfind([',', ';', ':', '(', ')', '.', '!', '?', '\u{2014}', '\u{2013}'])
+        .map(|i| i + before[i..].chars().next().map_or(1, char::len_utf8));
+    let start = match (start, before.rfind(" - ")) {
+        (Some(a), Some(b)) => a.max(b + 3),
+        (Some(a), None) => a,
+        (None, Some(b)) => b + 3,
+        (None, None) => 0,
+    };
+    &before[start..]
+}
+
+/// Substring of `sentence[at..]` up to the next clause delimiter.
+fn stance_clause_after(sentence: &str, at: usize) -> &str {
+    let after = &sentence[at..];
+    let end = after.find([',', ';', ':', '(', ')', '.', '!', '?', '\u{2014}', '\u{2013}']).unwrap_or(after.len());
+    &after[..end]
+}
+
+fn strip_list_and_emphasis(raw: &str) -> &str {
+    let mut s = raw.trim_start();
+    for marker in ["- ", "* ", "+ "] {
+        if let Some(rest) = s.strip_prefix(marker) {
+            s = rest.trim_start();
+            break;
+        }
+    }
+    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+    if (1..=9).contains(&digits) {
+        if let Some(rest) = s[digits..].strip_prefix(". ").or_else(|| s[digits..].strip_prefix(") ")) {
+            s = rest.trim_start();
+        }
+    }
+    s.trim_matches(['*', '_', ' '])
+}
+
+#[derive(Default)]
+struct DomainStance {
+    /// Positive preference: `(tool, line, col)` e.g. "Always use pnpm".
     preferred: Option<(&'static str, u32, u32)>,
-    /// Explicit bans: `(pm, line, col)` e.g. "Never use npm".
+    /// Explicit bans: `(tool, line, col)` e.g. "Never use npm".
     banned: Vec<(&'static str, u32, u32)>,
 }
 
-fn extract_pm_stance_from_prose(path: &str, prose: &[ProseLine]) -> PmStance {
-    let mut preferred = None;
-    let mut banned = Vec::new();
+#[derive(Default)]
+struct ToolchainStances {
+    by_domain: BTreeMap<ToolDomain, DomainStance>,
+}
+
+fn extract_toolchain_stances_from_prose(path: &str, prose: &[ProseLine]) -> ToolchainStances {
+    let mut out = ToolchainStances::default();
+    let mention_re = tool_mention_re();
+    let neg_re = neg_stance_re();
+    let pos_re = pos_stance_re();
+    let over_re = prefer_over_re();
+
     for line in prose {
+        if !mention_re.is_match(&line.text) {
+            continue;
+        }
         let mut from = 0;
         for sentence in guidance::split_sentences(path, &line.text) {
             let Some(found) = line.text[from..].find(&sentence.text) else { continue };
             let start = from + found;
             from = start + sentence.text.len();
-            let lower = sentence.text.to_ascii_lowercase();
-            let is_neg = ["never ", "don't ", "do not ", "must not ", "mustn't ", "avoid "]
-                .iter()
-                .any(|w| lower.contains(w));
-            let is_pos = ["use ", "always use ", "must use ", "prefer "]
-                .iter()
-                .any(|w| lower.contains(w));
-            for entry in &PM_PATTERNS {
-                let pm = entry.pm;
-                if entry.neg_pats.iter().any(|p| lower.contains(p)) {
-                    let col = lower.find(pm).map(|i| col_at(&line.text, start + i)).unwrap_or_else(|| col_at(&line.text, start));
-                    banned.push((pm, line.line, col));
+
+            let s = sentence.text.as_str();
+            if s.trim_end().ends_with('?') || !mention_re.is_match(s) {
+                continue;
+            }
+
+            // 1. Explicit negative stances (`banned`).
+            for caps in neg_re.captures_iter(s) {
+                let full = caps.get(0).unwrap();
+                let (tool_m, is_bare) = if let Some(m) = caps.name("bt").or_else(|| caps.name("bold")) {
+                    (m, false)
+                } else if let Some(m) = caps.name("bare") {
+                    (m, true)
+                } else {
+                    continue;
+                };
+                if is_bare && !bare_tool_boundary_ok(s, tool_m.end()) {
                     continue;
                 }
-                if preferred.is_none()
-                    && is_pos
-                    && entry.use_pats.iter().any(|p| lower.contains(p))
-                    && !is_neg
-                {
-                    let col = lower.find(pm).map(|i| col_at(&line.text, start + i)).unwrap_or_else(|| col_at(&line.text, start));
-                    preferred = Some((pm, line.line, col));
+                if in_quotes(&s[..full.start()]) {
+                    continue;
+                }
+                let prefix_lower = s[..full.start()].to_ascii_lowercase();
+                if STANCE_ILLUSTRATIVE.iter().any(|p| prefix_lower.contains(p)) {
+                    continue;
+                }
+                let before_lower = strip_list_and_emphasis(stance_clause_before(s, full.start())).to_ascii_lowercase();
+                let before_words: Vec<&str> = before_lower
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+                    .filter(|w| !w.is_empty())
+                    .collect();
+                if before_words.iter().any(|w| STANCE_CONDITIONS.contains(w)) {
+                    continue;
+                }
+                let Some((domain, tool)) = canonical_tool(tool_m.as_str()) else { continue };
+                let col = col_at(&line.text, start + tool_m.start());
+                out.by_domain.entry(domain).or_default().banned.push((tool, line.line, col));
+            }
+
+            // 2. Clear prescriptive positive stances (`preferred`).
+            let sent_lead = strip_list_and_emphasis(s).to_ascii_lowercase();
+            if sent_lead.starts_with("if ")
+                || sent_lead.starts_with("unless ")
+                || sent_lead.starts_with("whether ")
+            {
+                continue;
+            }
+            for caps in pos_re.captures_iter(s) {
+                let full = caps.get(0).unwrap();
+                let verb = caps.name("verb").map(|m| m.as_str()).unwrap_or("");
+                let (tool_m, is_bare) = if let Some(m) = caps.name("bt").or_else(|| caps.name("bold")) {
+                    (m, false)
+                } else if let Some(m) = caps.name("bare") {
+                    (m, true)
+                } else {
+                    continue;
+                };
+                if is_bare && !bare_tool_boundary_ok(s, tool_m.end()) {
+                    continue;
+                }
+                if in_quotes(&s[..full.start()]) {
+                    continue;
+                }
+                let prefix_lower = s[..full.start()].to_ascii_lowercase();
+                if STANCE_ILLUSTRATIVE.iter().any(|p| prefix_lower.contains(p)) {
+                    continue;
+                }
+                let before_lower = strip_list_and_emphasis(stance_clause_before(s, full.start())).to_ascii_lowercase();
+                let before_words: Vec<&str> = before_lower
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'')
+                    .filter(|w| !w.is_empty())
+                    .collect();
+                if before_words.iter().any(|w| STANCE_NEGATIONS.contains(w) || STANCE_CONDITIONS.contains(w)) {
+                    continue;
+                }
+
+                let prescriptive = if before_words.is_empty() {
+                    true
+                } else if before_words.iter().any(|w| STANCE_HEDGES.contains(w)) {
+                    false
+                } else {
+                    let last = *before_words.last().unwrap();
+                    if STANCE_PRESCRIPTIVE_LEADS.contains(&last) {
+                        true
+                    } else if before_words.len() == 1
+                        && matches!(last, "and" | "instead" | "otherwise" | "therefore" | "thus" | "then")
+                    {
+                        true
+                    } else if verb.eq_ignore_ascii_case("prefer")
+                        && over_re.is_match(&s[full.end()..])
+                        && matches!(before_words.as_slice(), ["we"] | ["you"] | ["agents"] | ["claude"] | ["codex"])
+                    {
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !prescriptive {
+                    continue;
+                }
+
+                let Some((domain, tool)) = canonical_tool(tool_m.as_str()) else { continue };
+                // Biome is commonly used purely as a formatter alongside ESLint as linter.
+                if tool == "biome" {
+                    let after_lower = stance_clause_after(s, full.end()).to_ascii_lowercase();
+                    if after_lower.contains("format") && !after_lower.contains("lint") {
+                        continue;
+                    }
+                }
+                let col = col_at(&line.text, start + tool_m.start());
+                let entry = out.by_domain.entry(domain).or_default();
+                if entry.preferred.is_none() {
+                    entry.preferred = Some((tool, line.line, col));
                 }
             }
         }
     }
-    PmStance { preferred, banned }
+    out
 }
 
-/// W106: cross-file contradictions in package manager guidance (file vs
-/// lockfile, or two guidance files disagreeing).
+/// Returns `(marker_file, implied_tool)` for `domain` at repo `root` only when
+/// markers for exactly one tool in `domain` exist (zero false positives in
+/// hybrid or mid-migration repos).
+fn unique_domain_marker(root: &Path, domain: ToolDomain, facts: &dyn RepoFacts) -> Option<(&'static str, &'static str)> {
+    let mut found: Option<(&'static str, &'static str)> = None;
+    for &(file, tool) in domain.markers() {
+        if facts.path_exists(root, file) {
+            match found {
+                None => found = Some((file, tool)),
+                Some((_, prev_tool)) if prev_tool == tool => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    found
+}
+
+/// W106: cross-file and repo-marker contradictions in toolchain guidance
+/// (JS & Python package managers, Python test/lint tools, JS test/lint tools).
 fn check_cross_file_contradictions(
     group: &Group<'_>,
     facts: &dyn RepoFacts,
-    stances_by_ptr: &BTreeMap<usize, &PmStance>,
+    stances_by_ptr: &BTreeMap<usize, &ToolchainStances>,
 ) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let root = group.files.first().and_then(|f| f.root.as_deref());
-    let lockfile_pm: Option<(&'static str, &'static str)> = root.and_then(|r| {
-        LOCKFILES
-            .iter()
-            .find(|(file, pm)| JS_PMS.contains(pm) && facts.path_exists(r, file))
-            .copied()
-    });
 
-    let active_files: Vec<&LintFile> = group
+    let active_files: Vec<(&LintFile, &ToolchainStances)> = group
         .files
         .iter()
         .copied()
@@ -2992,62 +3415,86 @@ fn check_cross_file_contradictions(
             let rel = lf.rel.as_deref().unwrap_or(lf.file.path.as_str());
             !is_specimen(rel) && describes_repo(rel)
         })
-        .collect();
-    let stances: Vec<(&LintFile, &PmStance)> = active_files
-        .iter()
-        .filter_map(|&lf| stances_by_ptr.get(&(lf as *const LintFile as usize)).map(|&s| (lf, s)))
-        .collect();
-    let all_preferred: Vec<(&str, &'static str, u32)> = stances
-        .iter()
-        .filter_map(|(lf, s)| s.preferred.map(|(pm, line, _)| (lf.file.path.as_str(), pm, line)))
+        .filter_map(|lf| stances_by_ptr.get(&(lf as *const LintFile as usize)).map(|&s| (lf, s)))
         .collect();
 
-    let mut first_preferred: Option<(&str, &'static str, u32)> = None;
-    for &(lf, stance) in &stances {
-        if let Some((pm, line, col)) = stance.preferred {
-            if let Some((lock, lock_pm)) = lockfile_pm {
-                if pm != lock_pm {
-                    out.push(
-                        Diagnostic::new(
-                            Code::W106,
-                            &lf.file.path,
-                            Pos::new(line, col),
-                            format!("contradiction: `{}` says to use `{pm}`, but `{lock}` implies `{lock_pm}`", lf.file.path),
-                        )
-                        .with_hint(format!("update `{}` to use `{lock_pm}` or remove the stale lockfile `{lock}`", lf.file.path)),
-                    );
-                }
-            }
-            match first_preferred {
-                None => first_preferred = Some((lf.file.path.as_str(), pm, line)),
-                Some((other_file, other_pm, other_line)) if other_pm != pm => {
-                    out.push(
-                        Diagnostic::new(
-                            Code::W106,
-                            &lf.file.path,
-                            Pos::new(line, col),
-                            format!("contradiction: `{}` says to use `{pm}`, but `{other_file}:{other_line}` says `{other_pm}`", lf.file.path),
-                        )
-                        .with_hint(format!("align package manager guidance across `{other_file}` and `{}`", lf.file.path)),
-                    );
-                }
-                _ => {}
-            }
+    for domain in ToolDomain::ALL {
+        let domain_stances: Vec<(&LintFile, &DomainStance)> = active_files
+            .iter()
+            .filter_map(|&(lf, all)| all.by_domain.get(&domain).map(|ds| (lf, ds)))
+            .collect();
+        if domain_stances.is_empty() {
+            continue;
         }
-        for &(banned_pm, line, col) in &stance.banned {
-            if let Some(&(other_file, _, other_line)) = all_preferred
-                .iter()
-                .find(|&&(f, pm, _)| pm == banned_pm && f != lf.file.path)
-            {
-                out.push(
-                    Diagnostic::new(
-                        Code::W106,
-                        &lf.file.path,
-                        Pos::new(line, col),
-                        format!("contradiction: `{}` forbids `{banned_pm}`, but `{other_file}:{other_line}` says to use it", lf.file.path),
-                    )
-                    .with_hint(format!("reconcile package manager guidance between `{other_file}` and `{}`", lf.file.path)),
-                );
+        let all_preferred: Vec<(&str, &'static str, u32)> = domain_stances
+            .iter()
+            .filter_map(|(lf, ds)| ds.preferred.map(|(tool, line, _)| (lf.file.path.as_str(), tool, line)))
+            .collect();
+        let repo_marker = if !all_preferred.is_empty() {
+            root.and_then(|r| unique_domain_marker(r, domain, facts))
+        } else {
+            None
+        };
+
+        let mut first_preferred: Option<(&str, &'static str, u32)> = None;
+        for &(lf, stance) in &domain_stances {
+            if let Some((tool, line, col)) = stance.preferred {
+                if let Some((marker, marker_tool)) = repo_marker {
+                    if tool != marker_tool {
+                        out.push(
+                            Diagnostic::new(
+                                Code::W106,
+                                &lf.file.path,
+                                Pos::new(line, col),
+                                format!("contradiction: `{}` says to use `{tool}`, but `{marker}` implies `{marker_tool}`", lf.file.path),
+                            )
+                            .with_hint(format!(
+                                "update `{}` to use `{marker_tool}` or remove the stale {} `{marker}`",
+                                lf.file.path,
+                                domain.marker_kind()
+                            )),
+                        );
+                    }
+                }
+                match first_preferred {
+                    None => first_preferred = Some((lf.file.path.as_str(), tool, line)),
+                    Some((other_file, other_tool, other_line)) if other_tool != tool => {
+                        out.push(
+                            Diagnostic::new(
+                                Code::W106,
+                                &lf.file.path,
+                                Pos::new(line, col),
+                                format!("contradiction: `{}` says to use `{tool}`, but `{other_file}:{other_line}` says `{other_tool}`", lf.file.path),
+                            )
+                            .with_hint(format!(
+                                "align {} guidance across `{other_file}` and `{}`",
+                                domain.label(),
+                                lf.file.path
+                            )),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            for &(banned_tool, line, col) in &stance.banned {
+                if let Some(&(other_file, _, other_line)) = all_preferred
+                    .iter()
+                    .find(|&&(f, tool, _)| tool == banned_tool && f != lf.file.path)
+                {
+                    out.push(
+                        Diagnostic::new(
+                            Code::W106,
+                            &lf.file.path,
+                            Pos::new(line, col),
+                            format!("contradiction: `{}` forbids `{banned_tool}`, but `{other_file}:{other_line}` says to use it", lf.file.path),
+                        )
+                        .with_hint(format!(
+                            "reconcile {} guidance between `{other_file}` and `{}`",
+                            domain.label(),
+                            lf.file.path
+                        )),
+                    );
+                }
             }
         }
     }
@@ -3180,6 +3627,7 @@ pub fn render_text_with_options(report: &LintReport, show_all_prose: bool) -> St
             out.push('\n');
         }
     }
+    let s = &report.summary;
     if omitted_prose > 0 {
         if printed > 0 {
             out.push('\n');
@@ -3191,7 +3639,12 @@ pub fn render_text_with_options(report: &LintReport, show_all_prose: bool) -> St
     } else if printed > 0 {
         out.push('\n');
     }
-    let s = &report.summary;
+    if s.prose_claims > 0 {
+        out.push_str(&format!(
+            "Claim split: {} enforceable (deterministic hooks), {} prose/judgment (keep as prose; eval with `ratchet test --models`).\n",
+            s.enforceable_claims, s.prose_claims,
+        ));
+    }
     let tokens_suffix = if s.always_loaded_tokens > 0 {
         format!(", ~{} always-loaded tokens", s.always_loaded_tokens)
     } else {
@@ -3690,7 +4143,11 @@ pub fn apply_rule_fixes(report: &LintReport, dry_run: bool) -> Result<LintFixRes
             }
             let Some(prop) = matched_proposal.or(fallback_proposal) else { continue };
             let mut rule = prop.rule;
-            rule.level = Level::Shadow;
+            rule.level = if rule.is_supported() && rule.tests.has_both_polarities() {
+                rule.max_level.unwrap_or(Level::Enforce)
+            } else {
+                Level::Shadow
+            };
             if !used_ids.insert(rule.id.clone()) {
                 continue;
             }
@@ -5022,7 +5479,7 @@ Never hallucinate architecture details.
         assert!(after.contains("id: no-verify\n"), "{after}");
         assert!(after.contains("id: no-force-push\n"), "{after}");
         assert!(after.contains("id: no-env-edits\n"), "{after}");
-        assert!(after.contains("level: shadow\n"), "{after}");
+        assert!(after.contains("level: enforce\n"), "{after}");
         // Duplicate rule id must NOT appear twice.
         assert_eq!(after.matches("id: no-force-push\n").count(), 1, "{after}");
 
@@ -5098,5 +5555,326 @@ Never commit with --no-verify.
         assert_eq!(std::fs::read_to_string(&claude_path).unwrap(), original);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w106_expanded_python_and_js_toolchains() {
+        // 1. Python package managers: uv vs poetry vs pip vs pipenv + lockfiles
+        let mut facts = repo();
+        facts.files.insert("uv.lock".to_owned());
+        let py_files = vec![
+            in_repo("AGENTS.md", "# Python\n\nAlways use uv for Python dependencies.\n"),
+            in_repo("CLAUDE.md", "# Python\n\nPrefer poetry over pip.\n"),
+        ];
+        let report = lint(&input(py_files), &facts, false);
+        let w106: Vec<&Diagnostic> = report.diagnostics.iter().filter(|d| d.code == Code::W106).collect();
+        assert_eq!(w106.len(), 2, "{w106:?}");
+        assert!(w106.iter().any(|d| d.message.contains("`poetry`") && d.message.contains("`uv.lock`")), "{w106:?}");
+        assert!(w106.iter().any(|d| d.message.contains("`poetry`") && d.message.contains("AGENTS.md:3")), "{w106:?}");
+
+        // Pipfile.lock vs pip
+        let mut pipenv_facts = repo();
+        pipenv_facts.files.insert("Pipfile.lock".to_owned());
+        let report = lint(&input(vec![in_repo("CLAUDE.md", "# Py\n\nUse pip for installs.\n")]), &pipenv_facts, false);
+        let w106: Vec<&Diagnostic> = report.diagnostics.iter().filter(|d| d.code == Code::W106).collect();
+        assert_eq!(w106.len(), 1, "{w106:?}");
+        assert!(w106[0].message.contains("`pip`") && w106[0].message.contains("`Pipfile.lock`") && w106[0].message.contains("`pipenv`"));
+
+        // poetry.lock vs uv
+        let mut poetry_facts = repo();
+        poetry_facts.files.insert("poetry.lock".to_owned());
+        let report = lint(&input(vec![in_repo("CLAUDE.md", "# Py\n\nAlways use `uv`.\n")]), &poetry_facts, false);
+        let w106: Vec<&Diagnostic> = report.diagnostics.iter().filter(|d| d.code == Code::W106).collect();
+        assert_eq!(w106.len(), 1, "{w106:?}");
+        assert!(w106[0].message.contains("`poetry.lock`") && w106[0].message.contains("`poetry`"));
+
+        // 2. Python test/lint: pytest vs unittest; ruff vs flake8
+        let mut py_tools_facts = repo();
+        py_tools_facts.files.insert("pytest.ini".to_owned());
+        py_tools_facts.files.insert("ruff.toml".to_owned());
+        let py_tools = vec![
+            in_repo("AGENTS.md", "# Test & Lint\n\nAlways use pytest.\nPrefer ruff over flake8.\n"),
+            in_repo("CLAUDE.md", "# Test & Lint\n\nUse unittest for all tests.\nAlways use flake8 for linting.\n"),
+        ];
+        let report = lint(&input(py_tools), &py_tools_facts, false);
+        let w106: Vec<&Diagnostic> = report.diagnostics.iter().filter(|d| d.code == Code::W106).collect();
+        assert_eq!(w106.len(), 4, "{w106:?}");
+        assert!(w106.iter().any(|d| d.message.contains("`unittest`") && d.message.contains("`pytest.ini`")));
+        assert!(w106.iter().any(|d| d.message.contains("`unittest`") && d.message.contains("AGENTS.md:3")));
+        assert!(w106.iter().any(|d| d.message.contains("`flake8`") && d.message.contains("`ruff.toml`")));
+        assert!(w106.iter().any(|d| d.message.contains("`flake8`") && d.message.contains("AGENTS.md:4")));
+
+        // 3. JS test/lint: biome vs eslint; vitest vs jest
+        let mut js_tools_facts = repo();
+        js_tools_facts.files.insert("biome.json".to_owned());
+        js_tools_facts.files.insert("vitest.config.ts".to_owned());
+        let js_tools = vec![
+            in_repo("AGENTS.md", "# JS\n\nWe prefer biome over eslint.\nAlways use **vitest**.\n"),
+            in_repo("CLAUDE.md", "# JS\n\nAlways use ESLint.\nPrefer jest over vitest.\n"),
+        ];
+        let report = lint(&input(js_tools), &js_tools_facts, false);
+        let w106: Vec<&Diagnostic> = report.diagnostics.iter().filter(|d| d.code == Code::W106).collect();
+        assert_eq!(w106.len(), 4, "{w106:?}");
+        assert!(w106.iter().any(|d| d.message.contains("`eslint`") && d.message.contains("`biome.json`")));
+        assert!(w106.iter().any(|d| d.message.contains("`eslint`") && d.message.contains("AGENTS.md:3")));
+        assert!(w106.iter().any(|d| d.message.contains("`jest`") && d.message.contains("`vitest.config.ts`")));
+        assert!(w106.iter().any(|d| d.message.contains("`jest`") && d.message.contains("AGENTS.md:4")));
+
+        // 4. Single sentence with both positive and negative stances ("Always use uv; never use pip.")
+        let combined = vec![
+            in_repo("AGENTS.md", "# Py\n\nAlways use uv; never use pip.\n"),
+            in_repo("CLAUDE.md", "# Py\n\nUse pip for dependencies.\n"),
+        ];
+        let report = run_lint(&input(combined));
+        let w106: Vec<&Diagnostic> = report.diagnostics.iter().filter(|d| d.code == Code::W106).collect();
+        assert_eq!(w106.len(), 2, "{w106:?}");
+        assert!(w106.iter().any(|d| d.file == "AGENTS.md" && d.message.contains("forbids `pip`")));
+        assert!(w106.iter().any(|d| d.file == "CLAUDE.md" && d.message.contains("says to use `pip`")));
+    }
+
+    #[test]
+    fn w106_zero_false_positive_guards() {
+        let mut facts = repo();
+        facts.files.insert("uv.lock".to_owned());
+        facts.files.insert("pnpm-lock.yaml".to_owned());
+        facts.files.insert("pytest.ini".to_owned());
+        facts.files.insert("ruff.toml".to_owned());
+        facts.files.insert("biome.json".to_owned());
+        facts.files.insert("vitest.config.ts".to_owned());
+
+        let safe_doc = "\
+# Guidelines
+
+## Negations (must never be treated as positive preferences)
+Never use pip or poetry.
+Do not use npm or yarn.
+Don't run flake8 or eslint.
+Avoid using jest or unittest.
+Must not use pipenv.
+
+## Passive, conditional, quoted, and illustrative mentions
+If you use pip, pin versions carefully.
+When you use jest, clear mocks.
+To use poetry, install it first.
+You can use unittest for quick stdlib experiments.
+Legacy services use flake8 and eslint.
+We migrated from jest to vitest last quarter.
+Should we use poetry here?
+\"Use npm\" was the old rule.
+For example, use yarn in third-party docs.
+If you are working in a legacy subpackage, use yarn.
+
+## Substring and API collisions (must respect word boundaries)
+Always use uvicorn for ASGI serving.
+Always use pipeline helpers for ETL.
+Use `jest.mock` carefully in legacy files.
+Use `unittest.mock` for patching.
+Use `pytest-cov` for coverage.
+Use `eslint-disable` sparingly.
+Use `npm publish` only in release CI.
+
+## Code fences (must be ignored)
+```markdown
+Always use poetry.
+Always use flake8.
+Always use jest.
+```
+";
+        let files = vec![
+            in_repo("CLAUDE.md", safe_doc),
+            in_repo("AGENTS.md", "# Formatting\n\nAlways use biome for formatting.\n"),
+            in_repo("evals/fixtures/sample/CLAUDE.md", "# Fixture\n\nAlways use poetry and jest.\n"),
+            in_repo("skills/py-guide/SKILL.md", "# Skill\n\nAlways use poetry and flake8.\n"),
+        ];
+        let report = lint(&input(files), &facts, false);
+        assert_eq!(at(&report, &[Code::W106]), none(), "unexpected W106 false positives: {report:?}");
+
+        // Hybrid repo with BOTH biome.json and eslint.config.js must not emit marker contradiction.
+        let mut hybrid = repo();
+        hybrid.files.insert("biome.json".to_owned());
+        hybrid.files.insert("eslint.config.js".to_owned());
+        let report = lint(&input(vec![in_repo("CLAUDE.md", "# Lint\n\nAlways use eslint.\n")]), &hybrid, false);
+        assert_eq!(at(&report, &[Code::W106]), none(), "hybrid repo should not flag marker contradiction: {report:?}");
+
+        // Biome for formatting + ESLint for linting across two files must not conflict.
+        let split_fmt_lint = vec![
+            in_repo("AGENTS.md", "# Fmt\n\nAlways use biome for formatting.\n"),
+            in_repo("CLAUDE.md", "# Lint\n\nAlways use eslint for linting.\n"),
+        ];
+        let report = run_lint(&input(split_fmt_lint));
+        assert_eq!(at(&report, &[Code::W106]), none(), "biome formatter vs eslint linter should not conflict: {report:?}");
+    }
+
+    #[test]
+    fn e005_fix_command_and_run_vs_finish_without_ok_examples() {
+        // (a1) Block rule A has a concrete `fix:` (and NO `ok:` example) caught by block rule B.
+        let block_fix_conflict = "\
+## pnpm-only
+
+```rule
+when: run
+deny: npm *, npx *
+```
+
+## typecheck
+
+```rule
+when: run
+deny: tsc *
+fix: npx tsc --noEmit
+```
+";
+        let report = one_file(block_fix_conflict);
+        let e005: Vec<&Diagnostic> = report.diagnostics.iter().filter(|d| d.code == Code::E005).collect();
+        assert_eq!(e005.len(), 1, "{report:?}");
+        assert_eq!(e005[0].rule_id.as_deref(), Some("typecheck"));
+        assert_eq!(e005[0].line, 13);
+        assert!(e005[0].message.contains("`fix` command of `typecheck` is caught by `pnpm-only`"), "{}", e005[0].message);
+
+        // (a2) Sidecar checks.yaml rule A has a concrete `fix:` caught by block rule B (and vice versa).
+        let sidecar_with_fix = "\
+ratchet: 1
+checks:
+  - id: no-raw-tsc
+    kind: action
+    from: { source: CLAUDE.md, quote: q }
+    level: shadow
+    match: { program: [tsc] }
+    message: Use npx tsc.
+    fix: npx tsc --noEmit
+";
+        let block_deny_npx = "## pnpm-only\n\n```rule\nwhen: run\ndeny: npx *\n```\n";
+        let report = run_lint(&with_sidecar(vec![in_repo("CLAUDE.md", block_deny_npx)], sidecar_with_fix));
+        let e005: Vec<&Diagnostic> = report.diagnostics.iter().filter(|d| d.code == Code::E005).collect();
+        assert_eq!(e005.len(), 1, "{report:?}");
+        assert_eq!(e005[0].file, ".ratchet/checks.yaml");
+        assert_eq!(e005[0].rule_id.as_deref(), Some("no-raw-tsc"));
+        assert!(e005[0].message.contains("caught by `pnpm-only`"), "{}", e005[0].message);
+
+        // (a3) Prose and template `fix:` values must NOT falsely fire E005 even against a pattern-only rule.
+        let prose_and_template = "\
+## no-verify
+
+```rule
+when: run
+pattern: --no-verify
+```
+
+## commit-style
+
+```rule
+when: run
+deny: git push --force
+fix: Commit normally without --no-verify and fix what the hook reports.
+```
+
+## use-template
+
+```rule
+when: run
+deny: yarn *
+fix: pnpm {{args}}
+```
+";
+        let report = one_file(prose_and_template);
+        assert_eq!(at(&report, &[Code::E005]), none(), "prose/template fix must not fire E005: {report:?}");
+
+        // (b1) Block `when: run` denies a command required by block `when: finish` (NO `ok:` examples).
+        let run_vs_finish = "\
+## pnpm-only
+
+```rule
+when: run
+deny: npm *, yarn *
+```
+
+## tests-before-done
+
+```rule
+when: finish
+require: npm test
+after: src/**
+```
+";
+        let report = one_file(run_vs_finish);
+        let e005: Vec<&Diagnostic> = report.diagnostics.iter().filter(|d| d.code == Code::E005).collect();
+        assert_eq!(e005.len(), 1, "{report:?}");
+        assert_eq!(e005[0].rule_id.as_deref(), Some("tests-before-done"));
+        assert_eq!(e005[0].line, 12);
+        assert!(
+            e005[0].message.contains("required command of `tests-before-done` is denied by `pnpm-only`")
+                && e005[0].message.contains("npm test"),
+            "{}",
+            e005[0].message
+        );
+
+        // (b2) Sidecar freshness rule vs block `when: run` rule (and sidecar `when: run` vs block `when: finish`).
+        let sidecar_fresh = "\
+ratchet: 1
+checks:
+  - id: tests-fresh
+    kind: freshness
+    from: { source: CLAUDE.md, quote: q }
+    level: shadow
+    when: { changed: ['src/**'] }
+    require: { commands: ['npm test'] }
+    message: Run tests.
+";
+        let block_deny_npm = "## pnpm-only\n\n```rule\nwhen: run\ndeny: npm *\n```\n";
+        let report = run_lint(&with_sidecar(vec![in_repo("CLAUDE.md", block_deny_npm)], sidecar_fresh));
+        let e005: Vec<&Diagnostic> = report.diagnostics.iter().filter(|d| d.code == Code::E005).collect();
+        assert_eq!(e005.len(), 1, "{report:?}");
+        assert_eq!(e005[0].file, ".ratchet/checks.yaml");
+        assert_eq!(e005[0].rule_id.as_deref(), Some("tests-fresh"));
+        assert!(e005[0].message.contains("denied by `pnpm-only`"), "{}", e005[0].message);
+
+        // Non-conflicting `when: finish` + `when: run` stays clean.
+        let clean_pair = "\
+## pnpm-only
+
+```rule
+when: run
+deny: npm *, yarn *
+```
+
+## tests-before-done
+
+```rule
+when: finish
+require: pnpm test
+after: src/**
+```
+";
+        assert_eq!(at(&one_file(clean_pair), &[Code::E005]), none());
+    }
+
+    #[test]
+    fn deterministic_vs_prose_split_in_text_and_json() {
+        let md = "# Rules\n\nNever commit with --no-verify.\nNever hallucinate architecture details.\nAlways keep error messages clear.\n";
+        let report = one_file(md);
+        assert_eq!(report.summary.unchecked_claims, 3);
+        assert_eq!(report.summary.enforceable_claims, 1);
+        assert_eq!(report.summary.prose_claims, 2);
+
+        let default_text = render_text_with_options(&report, false);
+        assert!(
+            default_text.contains("Claim split: 1 enforceable (deterministic hooks), 2 prose/judgment (keep as prose; eval with `ratchet test --models`)."),
+            "{default_text}"
+        );
+        let all_text = render_text_with_options(&report, true);
+        assert!(
+            all_text.contains("Claim split: 1 enforceable (deterministic hooks), 2 prose/judgment (keep as prose; eval with `ratchet test --models`)."),
+            "{all_text}"
+        );
+
+        let json: serde_json::Value = serde_json::from_str(&render_json(&report)).unwrap();
+        assert_eq!(json["summary"]["unchecked_claims"], 3);
+        assert_eq!(json["summary"]["enforceable_claims"], 1);
+        assert_eq!(json["summary"]["prose_claims"], 2);
+
+        // When prose_claims == 0, no Claim split line is printed.
+        let only_enf = one_file("# Rules\n\nNever commit with --no-verify.\n");
+        assert_eq!(only_enf.summary.prose_claims, 0);
+        assert!(!render_text(&only_enf).contains("Claim split:"));
     }
 }

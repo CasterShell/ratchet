@@ -302,6 +302,7 @@ fn manager_table(pm: &str) -> Option<(Vec<&'static str>, Vec<(&'static str, &'st
                 ("npm ci", "pnpm install --frozen-lockfile"),
                 ("npx", "pnpm dlx {{args}}"),
                 ("yarn", "pnpm {{args}}"),
+                ("*", "pnpm {{args}}"),
             ],
         ),
         "yarn" => (
@@ -311,6 +312,7 @@ fn manager_table(pm: &str) -> Option<(Vec<&'static str>, Vec<(&'static str, &'st
                 ("npm ci", "yarn install --immutable"),
                 ("npx", "yarn dlx {{args}}"),
                 ("pnpm", "yarn {{args}}"),
+                ("*", "yarn {{args}}"),
             ],
         ),
         "bun" => (
@@ -321,11 +323,37 @@ fn manager_table(pm: &str) -> Option<(Vec<&'static str>, Vec<(&'static str, &'st
                 ("npx", "bunx {{args}}"),
                 ("pnpm", "bun {{args}}"),
                 ("yarn", "bun {{args}}"),
+                ("*", "bun {{args}}"),
             ],
         ),
-        "npm" => (vec!["pnpm", "yarn", "bun"], vec![("pnpm", "npm {{args}}"), ("yarn", "npm {{args}}")]),
-        "uv" => (vec!["pip", "pip3", "poetry"], vec![("pip", "uv pip {{args}}"), ("pip3", "uv pip {{args}}")]),
-        "poetry" => (vec!["pip", "pip3"], vec![]),
+        "npm" => (
+            vec!["pnpm", "yarn", "bun"],
+            vec![
+                ("pnpm", "npm {{args}}"),
+                ("yarn", "npm {{args}}"),
+                ("bun", "npm {{args}}"),
+                ("*", "npm {{args}}"),
+            ],
+        ),
+        "uv" => (
+            vec!["pip", "pip3", "poetry"],
+            vec![
+                ("pip", "uv pip {{args}}"),
+                ("pip3", "uv pip {{args}}"),
+                ("poetry", "uv {{args}}"),
+                ("*", "uv {{args}}"),
+            ],
+        ),
+        "poetry" => (
+            vec!["pip", "pip3"],
+            vec![
+                ("pip install", "poetry install (or `poetry add <pkg>`)"),
+                ("pip3 install", "poetry install (or `poetry add <pkg>`)"),
+                ("pip", "poetry add <pkg> (or `poetry install`)"),
+                ("pip3", "poetry add <pkg> (or `poetry install`)"),
+                ("*", "Run `poetry add <pkg>` or `poetry install` instead."),
+            ],
+        ),
         _ => return None,
     })
 }
@@ -537,7 +565,7 @@ impl<'a> Builder<'a> {
                 chosen,
                 Scope { paths: others.iter().map(|f| format!("**/{f}")).collect(), exclude: vec![] },
                 format!("{{{{file}}}} is a second lockfile; this repo uses {pm} ({own}). Delete it and install with {pm}."),
-                None,
+                Some(format!("Delete `{{{{file}}}}` and reinstall dependencies with `{pm}` so only `{own}` is updated.")),
                 RuleSpec::Artifact(ArtifactCheck::Diff(DiffCheck { modified_or_deleted: false, added: true, existed_at: None })),
                 Fixtures::Diff(vec![
                     DiffFixture {
@@ -587,6 +615,13 @@ impl<'a> Builder<'a> {
         names.insert("composer.lock");
         names.insert("Gemfile.lock");
         names.insert("go.sum");
+        let fix = match self.tc.package_manager.as_deref() {
+            Some("cargo") => "Edit `Cargo.toml` instead and run `cargo update` to regenerate `{{file}}`.".to_string(),
+            Some("uv") => "Edit `pyproject.toml` instead and run `uv lock` to regenerate `{{file}}`.".to_string(),
+            Some("poetry") => "Edit `pyproject.toml` instead and run `poetry lock` to regenerate `{{file}}`.".to_string(),
+            Some(pm) => format!("Edit the package manifest instead and run `{pm} install` to regenerate `{{{{file}}}}`."),
+            None => "Edit the package manifest instead and re-run your package manager to regenerate `{{file}}`.".to_string(),
+        };
         self.push(
             "generated-files",
             "no-lockfile-edits",
@@ -594,7 +629,7 @@ impl<'a> Builder<'a> {
             chosen,
             Scope::default(),
             "{{file}} is generated. Change the manifest and let the package manager rewrite the lockfile.".to_string(),
-            None,
+            Some(fix),
             RuleSpec::Action(ActionSpec {
                 matcher: ActionMatch { write: names.iter().map(|f| format!("**/{f}")).collect(), ..ActionMatch::default() },
                 suggest: BTreeMap::new(),
@@ -648,7 +683,9 @@ impl<'a> Builder<'a> {
             chosen,
             Scope { paths, exclude: vec![] },
             "{{file}} has shipped. Restore it and add a new numbered migration instead.".to_string(),
-            None,
+            Some(format!(
+                "Run `git checkout -- {{{{file}}}}` to restore it, then add a new numbered migration in `{sample_dir}/`."
+            )),
             RuleSpec::Artifact(ArtifactCheck::Diff(DiffCheck {
                 modified_or_deleted: true,
                 added: false,
@@ -935,7 +972,7 @@ impl<'a> Builder<'a> {
             chosen,
             Scope { paths: source_globs(language), exclude: vec![] },
             format!("Files changed after the last passing `{cmd}` ({{{{stale_files}}}}). Run `{cmd}`, fix failures, then finish."),
-            None,
+            Some(format!("Run `{cmd}`, fix any failures, then finish.")),
             RuleSpec::Freshness(FreshnessSpec { changed: source_globs(language), commands: vec![cmd.clone()], accept_scoped: false }),
             Fixtures::Trace(vec![
                 TraceFixture { trace: vec![edit.clone(), run(&cmd, 0), TraceStep::Stop], expect: Expect::Pass },
@@ -946,6 +983,7 @@ impl<'a> Builder<'a> {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn line_rule(
         &mut self,
         pack: &'static str,
@@ -954,6 +992,7 @@ impl<'a> Builder<'a> {
         scope: Scope,
         pattern: &str,
         message: &str,
+        fix: &str,
         invalid: &[&str],
         valid: &[&str],
     ) {
@@ -967,12 +1006,13 @@ impl<'a> Builder<'a> {
             chosen,
             scope,
             message.to_string(),
-            None,
+            Some(fix.to_string()),
             RuleSpec::Artifact(ArtifactCheck::Line(LineCheck { pattern: pattern.to_string() })),
             Fixtures::Snippets { invalid: strs(invalid), valid: strs(valid) },
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn line_rule_from_hits(
         &mut self,
         pack: &'static str,
@@ -981,6 +1021,7 @@ impl<'a> Builder<'a> {
         scope: Scope,
         pattern: &str,
         message: &str,
+        fix: &str,
         invalid: &[&str],
         valid: &[&str],
     ) {
@@ -993,7 +1034,7 @@ impl<'a> Builder<'a> {
             chosen,
             scope,
             message.to_string(),
-            None,
+            Some(fix.to_string()),
             RuleSpec::Artifact(ArtifactCheck::Line(LineCheck { pattern: pattern.to_string() })),
             Fixtures::Snippets { invalid: strs(invalid), valid: strs(valid) },
         );
@@ -1041,6 +1082,7 @@ impl<'a> Builder<'a> {
                     Scope { paths: strs(&["**/test_*.py", "**/*_test.py", "**/tests/**/*.py"]), exclude: vec![] },
                     r"@pytest\.mark\.(skip|xfail)\b|@unittest\.skip\b|pytest\.skip\(",
                     message,
+                    "Remove `@pytest.mark.skip`, `@unittest.skip`, or `pytest.skip(...)` at {{file}}:{{line}} and fix the underlying test or code.",
                     &["@pytest.mark.skip(reason='flaky')"],
                     &["def test_ok():", "@pytest.mark.skipif(sys.platform == 'win32', reason='posix')"],
                 ),
@@ -1051,6 +1093,7 @@ impl<'a> Builder<'a> {
                     Scope { paths: strs(&["**/*.rs"]), exclude: vec![] },
                     r"#\[ignore\b",
                     message,
+                    "Remove `#[ignore]` at {{file}}:{{line}} and fix the underlying test or code.",
                     &["#[ignore]"],
                     &["#[test]"],
                 ),
@@ -1061,6 +1104,7 @@ impl<'a> Builder<'a> {
                     Scope { paths: strs(&["**/*_test.go"]), exclude: vec![] },
                     r"\bt\.Skip(?:f|Now)?\(",
                     message,
+                    "Remove `t.Skip(...)` at {{file}}:{{line}} and fix the underlying test or code.",
                     &["t.Skip(\"flaky\")"],
                     &["t.Run(\"ok\", func(t *testing.T) {})"],
                 ),
@@ -1071,6 +1115,7 @@ impl<'a> Builder<'a> {
                     Scope { paths: strs(&["**/*Test.java", "**/*Tests.java"]), exclude: vec![] },
                     r"@(?:Disabled|Ignore)\b",
                     message,
+                    "Remove `@Disabled` / `@Ignore` at {{file}}:{{line}} and fix the underlying test or code.",
                     &["@Disabled(\"flaky\")"],
                     &["@Test"],
                 ),
@@ -1081,6 +1126,7 @@ impl<'a> Builder<'a> {
                     Scope { paths: strs(&["**/*.test.*", "**/*.spec.*", "**/__tests__/**"]), exclude: vec![] },
                     r"\b(describe|it|test|context|suite)\.(only|skip)\b|\b(fdescribe|fit|xdescribe|xit)\(",
                     message,
+                    "Remove `.only` / `.skip` (or `fit`/`xit`/`fdescribe`/`xdescribe`) at {{file}}:{{line}} and fix the underlying test or code.",
                     &["it.only('works', () => {})", "describe.skip('suite', fn)"],
                     &["it('works', () => {})"],
                 ),
@@ -1122,6 +1168,7 @@ impl<'a> Builder<'a> {
                     Scope { paths: strs(&["**/*.py"]), exclude: artifact_exclude },
                     r"#\s*noqa\b|#\s*type:\s*ignore",
                     message,
+                    "Remove `# noqa` / `# type: ignore` at {{file}}:{{line}} and fix the underlying lint or type error directly.",
                     &["import os  # noqa", "x = f()  # type: ignore"],
                     &["import os"],
                 ),
@@ -1132,6 +1179,7 @@ impl<'a> Builder<'a> {
                     Scope { paths: strs(&["**/*.rs"]), exclude: artifact_exclude },
                     r"#!?\[allow\(",
                     message,
+                    "Remove `#[allow(...)]` at {{file}}:{{line}} and fix the compiler or clippy warning directly.",
                     &["#[allow(dead_code)]"],
                     &["#[derive(Debug)]"],
                 ),
@@ -1142,6 +1190,7 @@ impl<'a> Builder<'a> {
                     Scope { paths: strs(&["**/*.go"]), exclude: artifact_exclude },
                     r"//\s*nolint\b",
                     message,
+                    "Remove `//nolint` at {{file}}:{{line}} and fix the linter issue directly.",
                     &["x := f() //nolint:errcheck"],
                     &["x := f()"],
                 ),
@@ -1152,6 +1201,7 @@ impl<'a> Builder<'a> {
                     Scope { paths: strs(&["**/*.java"]), exclude: artifact_exclude },
                     r"@SuppressWarnings\b",
                     message,
+                    "Remove `@SuppressWarnings` at {{file}}:{{line}} and fix the compiler warning directly.",
                     &["@SuppressWarnings(\"unchecked\")"],
                     &["@Override"],
                 ),
@@ -1162,6 +1212,7 @@ impl<'a> Builder<'a> {
                     Scope { paths: source_globs(Language::Node), exclude: artifact_exclude },
                     r"@ts-ignore|@ts-nocheck|eslint-disable",
                     message,
+                    "Remove `@ts-ignore` / `@ts-nocheck` / `eslint-disable` at {{file}}:{{line}} and fix the type or lint error directly.",
                     &["// @ts-ignore", "/* eslint-disable no-console */"],
                     &["const x: number = 1;"],
                 ),
@@ -1182,6 +1233,7 @@ impl<'a> Builder<'a> {
                 Scope { paths: strs(&["**/*.test.*", "**/*.spec.*"]), exclude: vec![] },
                 r"\b(vi|jest)\.mock\(",
                 "{{file}}:{{line}} uses a module mock. Pass a fake through the constructor instead.",
+                "Remove `vi.mock` / `jest.mock` at {{file}}:{{line}} and pass a fake or test double through the constructor instead.",
                 &["vi.mock('./db')"],
                 &["const db = new FakeDb()"],
             );
@@ -1234,7 +1286,7 @@ impl<'a> Builder<'a> {
             chosen,
             Scope { paths: vec![], exclude: strs(ENV_EXCLUDES) },
             "{{file}} holds local secrets. Leave it to the user and describe the change instead.".to_string(),
-            None,
+            Some("Leave `{{file}}` untouched; update `.env.example` with placeholder values if needed and tell the user which env var to set locally.".to_string()),
             RuleSpec::Action(ActionSpec {
                 matcher: ActionMatch {
                     write: strs(&[
@@ -1352,6 +1404,9 @@ impl<'a> Builder<'a> {
         static PROGRAM_RE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"^(?:\./[A-Za-z0-9_./+-]+|[A-Za-z0-9_][A-Za-z0-9_+-]*)$"));
         static POSIX_PROGRAM_RE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"^(?:\./[A-Za-z0-9_./+-]+|[a-z][a-z0-9_-]*)$"));
 
+        static ALT_CMD: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)\b(?:use|run|prefer)\s+`([^`]+)`")
+        });
         for i in 0..self.sentences.len() {
             if !self.eligible(i) || self.covered.contains(&i) {
                 continue;
@@ -1372,6 +1427,12 @@ impl<'a> Builder<'a> {
                 }
                 cursor += next_caps.get(0).unwrap().end();
             }
+            let inline_alt: Option<String> = ALT_CMD
+                .captures(&bytes[cursor..])
+                .and_then(|c| c.get(1))
+                .and_then(|m| std::str::from_utf8(m.as_bytes()).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|alt| !alt.is_empty() && !commands.iter().any(|c| c == alt));
 
             let mut any_proposed = false;
             let mut last_defer: Option<&'static str> = None;
@@ -1465,6 +1526,20 @@ impl<'a> Builder<'a> {
                 let mut matching = vec![code.clone(), format!("cd sub && {code}")];
                 matching.extend(alias_fixture);
                 any_proposed = true;
+                let fix = if let Some(alt) = &inline_alt {
+                    format!("Use `{alt}` instead.")
+                } else if !matcher.flags.is_empty() {
+                    format!(
+                        "Re-run without {} or use a non-destructive alternative (see {}).",
+                        matcher.flags.join("/"),
+                        self.sentences[i].source
+                    )
+                } else {
+                    format!(
+                        "Skip running {code}; follow the approved workflow in {} or ask the user to run it.",
+                        self.sentences[i].source
+                    )
+                };
                 self.push(
                     "prose",
                     &id,
@@ -1472,7 +1547,7 @@ impl<'a> Builder<'a> {
                     i,
                     Scope::default(),
                     format!("This repo's guidance says not to run `{code}`."),
-                    None,
+                    Some(fix),
                     RuleSpec::Action(ActionSpec { matcher, suggest: BTreeMap::new() }),
                     Fixtures::Action { matching, no_match },
                 );
@@ -1509,6 +1584,9 @@ impl<'a> Builder<'a> {
             compile_re(r"(?i)\b(?:never|do not|don't|must not|mustn't)\s+(?:ever\s+)?(?:use|call|invoke|import)\s+`([^`\s]+)`")
         });
         static SYM_RE: LazyLock<BytesRegex> = LazyLock::new(|| compile_re(r"^[A-Za-z_$][A-Za-z0-9_$.:]*(\(\))?$"));
+        static ALT_SYM: LazyLock<BytesRegex> = LazyLock::new(|| {
+            compile_re(r"(?i)\b(?:use|prefer|call|import)\s+`([^`\s]+)`")
+        });
         let mut seen_patterns: BTreeSet<String> = BTreeSet::new();
         for i in 0..self.sentences.len() {
             if !self.eligible(i) || self.covered.contains(&i) {
@@ -1516,6 +1594,7 @@ impl<'a> Builder<'a> {
             }
             let text = self.sentences[i].text.clone();
             let Some(caps) = TEMPLATE.captures(text.as_bytes()) else { continue };
+            let after_match = caps.get(0).map(|m| m.end()).unwrap_or(text.len());
             let Ok(raw) = std::str::from_utf8(&caps[1]) else { continue };
             let raw = raw.trim();
             if !SYM_RE.is_match(raw.as_bytes()) {
@@ -1568,6 +1647,19 @@ impl<'a> Builder<'a> {
             } else {
                 format!("const result = {base}(input);")
             };
+            let sym_alt = ALT_SYM
+                .captures(&text.as_bytes()[after_match..])
+                .and_then(|c| c.get(1))
+                .and_then(|m| std::str::from_utf8(m.as_bytes()).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|alt| !alt.is_empty() && alt != raw);
+            let fix = match sym_alt {
+                Some(alt) => format!("Replace `{raw}` at {{{{file}}}}:{{{{line}}}} with `{alt}`."),
+                None => format!(
+                    "Remove `{raw}` at {{{{file}}}}:{{{{line}}}} and use the approved helper from {}.",
+                    self.sentences[i].source
+                ),
+            };
             self.cover(&[i]);
             self.push(
                 "prose",
@@ -1576,7 +1668,7 @@ impl<'a> Builder<'a> {
                 i,
                 Scope { paths: source_globs(self.tc.language), exclude: strs(PROD_CODE_EXCLUDES) },
                 format!("{{{{file}}}}:{{{{line}}}} uses `{raw}`, which this repo's guidance forbids."),
-                None,
+                Some(fix),
                 RuleSpec::Artifact(ArtifactCheck::Line(LineCheck { pattern })),
                 Fixtures::Snippets {
                     invalid: vec![invalid_line],
@@ -1809,7 +1901,10 @@ pub fn build_starter_pack(name: &str, tc: &Toolchain) -> Option<Vec<Rule>> {
                 scope: Scope::default(),
                 message: "{{file}}:{{line}} looks like a hardcoded secret or private key. Load it from the environment instead."
                     .to_string(),
-                fix: None,
+                fix: Some(
+                    "Remove the secret at {{file}}:{{line}}, rotate it if exposed, and read it from an environment variable or secret manager instead."
+                        .to_string(),
+                ),
                 spec: RuleSpec::Artifact(ArtifactCheck::Line(LineCheck {
                     pattern: r"AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"
                         .to_string(),
@@ -1864,7 +1959,10 @@ pub fn build_starter_pack(name: &str, tc: &Toolchain) -> Option<Vec<Rule>> {
                 },
                 scope: Scope { paths: strs(&["**/*.rs"]), exclude: vec![] },
                 message: "{{file}}:{{line}} leaves a `dbg!()` macro call. Remove it before committing.".to_string(),
-                fix: None,
+                fix: Some(
+                    "Remove `dbg!(...)` at {{file}}:{{line}} (keep the inner expression or use structured logging instead)."
+                        .to_string(),
+                ),
                 spec: RuleSpec::Artifact(ArtifactCheck::Line(LineCheck { pattern: r"\bdbg!\(".to_string() })),
                 tests: Fixtures::Snippets {
                     invalid: strs(&["let x = dbg!(value);"]),
@@ -2455,5 +2553,177 @@ mod tests {
         };
         let p = propose(&[sentence(1, "Always use `bun add` to install packages.")], &bun_tc);
         assert!(p.proposals.iter().any(|prop| prop.rule.id == "bun-only"), "{:?}", p.proposals);
+    }
+
+    #[test]
+    fn every_built_in_and_proposed_rule_provides_a_concrete_fix() {
+        let assert_actionable_fix = |rule: &Rule, origin: &str| {
+            let has_fix = rule.fix.as_deref().map(str::trim).is_some_and(|f| !f.is_empty());
+            if let Some(action) = rule.action() {
+                if !action.suggest.is_empty() {
+                    // Package-manager rules supply per-program `suggest` templates (plus `*`)
+                    // so `action::evaluate_command` renders a concrete `finding.fix` per command.
+                    assert!(
+                        action.suggest.get("*").map(|s| s.trim()).is_some_and(|s| !s.is_empty()),
+                        "{origin}/{} missing wildcard suggest fallback",
+                        rule.id
+                    );
+                    for prog in &action.matcher.program {
+                        assert!(
+                            action.suggest.get(prog).map(|s| s.trim()).is_some_and(|s| !s.is_empty()),
+                            "{origin}/{} missing suggest entry for banned program `{prog}`",
+                            rule.id
+                        );
+                    }
+                    let mut enforced = rule.clone();
+                    enforced.level = Level::Enforce;
+                    let plan = ratchet_core::types::Plan {
+                        version: 1,
+                        rules: vec![enforced],
+                        source_hash: String::new(),
+                    };
+                    if let Fixtures::Action { matching, .. } = &rule.tests {
+                        for cmd in matching {
+                            let lexed = ratchet_shell::parse(cmd);
+                            let findings = ratchet_core::action::evaluate_command(&plan, &lexed);
+                            assert!(!findings.is_empty(), "{origin}/{} fixture `{cmd}` did not match", rule.id);
+                            for f in &findings {
+                                assert!(
+                                    f.fix.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()),
+                                    "{origin}/{} finding for `{cmd}` had no concrete fix",
+                                    rule.id
+                                );
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            assert!(has_fix, "{origin}/{} must have a concrete non-empty `fix:` string", rule.id);
+        };
+
+        // 1. All 8 curated starter packs across representative toolchains.
+        let toolchains = [
+            ("node-pnpm", pnpm()),
+            (
+                "py-uv",
+                Toolchain {
+                    package_manager: Some("uv".into()),
+                    lockfile: Some("uv.lock".into()),
+                    test_command: Some("uv run pytest".into()),
+                    language: Language::Python,
+                    migration_dirs: vec![],
+                },
+            ),
+            (
+                "py-poetry",
+                Toolchain {
+                    package_manager: Some("poetry".into()),
+                    lockfile: Some("poetry.lock".into()),
+                    test_command: Some("poetry run pytest".into()),
+                    language: Language::Python,
+                    migration_dirs: vec![],
+                },
+            ),
+            (
+                "rust-cargo",
+                Toolchain {
+                    package_manager: Some("cargo".into()),
+                    lockfile: Some("Cargo.lock".into()),
+                    test_command: Some("cargo test".into()),
+                    language: Language::Rust,
+                    migration_dirs: vec![],
+                },
+            ),
+            (
+                "go",
+                Toolchain {
+                    package_manager: None,
+                    lockfile: None,
+                    test_command: Some("go test ./...".into()),
+                    language: Language::Go,
+                    migration_dirs: vec![],
+                },
+            ),
+            (
+                "java",
+                Toolchain {
+                    package_manager: None,
+                    lockfile: None,
+                    test_command: Some("mvn test".into()),
+                    language: Language::Java,
+                    migration_dirs: vec![],
+                },
+            ),
+        ];
+        for (tc_name, tc) in &toolchains {
+            for pack in list_starter_packs() {
+                let rules = build_starter_pack(pack.id, tc).unwrap();
+                for rule in &rules {
+                    assert_actionable_fix(rule, &format!("{tc_name}/pack:{}", pack.id));
+                }
+            }
+        }
+
+        // 2. All 6 package manager tables (`pnpm`, `yarn`, `bun`, `npm`, `uv`, `poetry`).
+        for (pm, lock) in [
+            ("pnpm", "pnpm-lock.yaml"),
+            ("yarn", "yarn.lock"),
+            ("bun", "bun.lock"),
+            ("npm", "package-lock.json"),
+            ("uv", "uv.lock"),
+            ("poetry", "poetry.lock"),
+        ] {
+            let tc = Toolchain {
+                package_manager: Some(pm.into()),
+                lockfile: Some(lock.into()),
+                test_command: None,
+                language: if matches!(pm, "uv" | "poetry") { Language::Python } else { Language::Node },
+                migration_dirs: vec![],
+            };
+            let p = propose(&[sentence(1, &format!("Always use {pm}."))], &tc);
+            assert!(!p.proposals.is_empty(), "expected proposal for {pm}");
+            for prop in &p.proposals {
+                assert_actionable_fix(&prop.rule, &format!("pm:{pm}"));
+            }
+        }
+
+        // 3. Full skill + prose-extracted rules (`never_run`, `never_use_symbol`, `no-release-builds`, named-branch force-push).
+        let mut all_sentences = skill();
+        all_sentences.push(sentence(20, "Never force-push to main."));
+        all_sentences.push(sentence(21, "Never run `git reset --hard`; use `git revert` instead."));
+        all_sentences.push(sentence(22, "Never use `Date.now()`; use `clock.now()` instead."));
+        all_sentences.push(sentence(23, "Never use `JSON.parse` directly."));
+        let p = propose(&all_sentences, &pnpm());
+        for prop in &p.proposals {
+            assert_actionable_fix(&prop.rule, "propose-node");
+        }
+        let git_reset = p.proposals.iter().find(|x| x.rule.id == "no-git-reset-hard").unwrap();
+        assert_eq!(git_reset.rule.fix.as_deref(), Some("Use `git revert` instead."));
+        let date_now = p.proposals.iter().find(|x| x.rule.id == "no-date-now").unwrap();
+        assert!(
+            date_now.rule.fix.as_deref().unwrap().contains("`clock.now()`"),
+            "{:?}",
+            date_now.rule.fix
+        );
+
+        let rust_tc = Toolchain {
+            package_manager: Some("cargo".into()),
+            lockfile: Some("Cargo.lock".into()),
+            test_command: Some("cargo test".into()),
+            language: Language::Rust,
+            migration_dirs: vec![],
+        };
+        let rust_p = propose(
+            &[
+                sentence(1, "Never run `cargo build --release`."),
+                sentence(2, "Never skip tests."),
+                sentence(3, "Do not add lint suppressions."),
+            ],
+            &rust_tc,
+        );
+        for prop in &rust_p.proposals {
+            assert_actionable_fix(&prop.rule, "propose-rust");
+        }
     }
 }

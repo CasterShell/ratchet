@@ -809,6 +809,63 @@ pub fn session_start(ctx: &Ctx<'_>, input: &SessionStartInput) -> anyhow::Result
     Ok(user_output(ctx, session_id, Vec::new()))
 }
 
+/// Builds an escalated denial reason on 2nd+ repeat attempt of the same
+/// `(rule_id, subject)` in the same session, keeping the output within
+/// `DENY_MAX_BYTES` and prominently surfacing the concrete `fix:` action.
+fn escalate_deny_reason(
+    finding: &Finding,
+    tool_kind: &str,
+    attempt: u32,
+    base_reason: &str,
+) -> String {
+    let noun = if tool_kind == "write" { "write" } else { "command" };
+    let header = format!(
+        "Blocked again (attempt #{attempt}) by {}. Do not retry this {noun}.",
+        finding.rule_id
+    );
+    let fix = finding.fix.as_deref().map(render::sanitize).filter(|f| !f.is_empty());
+    let combined = match &fix {
+        Some(f) => format!("{header}\nfix: {f}\n{base_reason}"),
+        None => format!("{header}\n{base_reason}"),
+    };
+    if combined.len() <= DENY_MAX_BYTES {
+        return combined;
+    }
+    let mut compact = String::with_capacity(DENY_MAX_BYTES);
+    compact.push_str(&header);
+    match &fix {
+        Some(f) => {
+            compact.push_str("\nfix: ");
+            compact.push_str(f);
+        }
+        None => {
+            compact.push_str("\n  why    ");
+            compact.push_str(&render::sanitize(&finding.message));
+        }
+    }
+    compact.push_str("\nratchet: blocked by ");
+    compact.push_str(&finding.rule_id);
+    compact.push_str("\n  wrong? tell the user; they can run `ratchet wrong ");
+    compact.push_str(&finding.rule_id);
+    compact.push_str("`. Do not run it yourself.");
+    render::truncate_bytes(&compact, DENY_MAX_BYTES)
+}
+
+/// Ordered, deduplicated `enforce` findings of one PreToolUse call (matching
+/// `action::decide_command_action`'s primary finding selection).
+fn ordered_enforce_findings<'a>(findings: &'a [Finding], commands: &[SimpleCommand]) -> Vec<&'a Finding> {
+    let position = |f: &Finding| {
+        f.observed
+            .as_deref()
+            .and_then(|o| commands.iter().position(|c| c.text == o))
+            .unwrap_or(usize::MAX)
+    };
+    let mut enforce: Vec<&Finding> = findings.iter().filter(|f| f.level == Level::Enforce).collect();
+    enforce.sort_by(|a, b| (position(a), a.sort_key()).cmp(&(position(b), b.sort_key())));
+    enforce.dedup_by(|b, a| a.rule_id == b.rule_id && a.observed == b.observed && a.path == b.path);
+    enforce
+}
+
 /// Lexes a Bash command or relativises a write path, evaluates action
 /// rules, records violations / warns / shadow hits in `events.jsonl`, and
 /// returns the deny, the warn `systemMessage` (once per session per rule,
@@ -816,89 +873,147 @@ pub fn session_start(ctx: &Ctx<'_>, input: &SessionStartInput) -> anyhow::Result
 /// allowed. No children, no writes on a pass.
 pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<HookOutput> {
     let session_id = &input.session_id;
-    let (findings, commands): (Vec<Finding>, Vec<SimpleCommand>) =
-        match ToolCall::from_hook_input(&input.tool_name, &input.tool_input) {
-            ToolCall::Bash { command } => {
-                let lexed = ratchet_shell::lex(&command);
-                // A handler started for `Bash(<program> *)` answers for that
-                // program's commands only; the handlers of the other programs
-                // in a compound command answer for theirs, so no finding is
-                // reported (or logged) twice.
-                let commands: Vec<SimpleCommand> = match ctx.pattern {
-                    Some(program) => lexed.commands.iter().filter(|c| c.program == program).cloned().collect(),
-                    None => lexed.commands.clone(),
-                };
-                let findings = action::evaluate_command(ctx.plan, &commands);
-                // Part of the line could not be followed (dynamic program,
-                // unterminated quote, over a cap). The call proceeds; the gap is
-                // recorded so `status` can show it. Not a fail-open: it must not
-                // trip the breaker.
-                if lexed.is_opaque() && !findings.iter().any(|f| f.level == Level::Enforce) {
-                    let reasons: Vec<String> = lexed.opaque.iter().map(|o| format!("{o:?}")).collect();
-                    log_event(
-                        ctx,
-                        EventKind::Deferral,
-                        session_id,
-                        HookEventName::PreToolUse,
-                        None,
-                        format!("opaque command ({})", reasons.join(", ")),
-                    );
-                }
-                (findings, commands)
+    let tool_call = ToolCall::from_hook_input(&input.tool_name, &input.tool_input);
+    let tool_kind = match &tool_call {
+        ToolCall::Bash { .. } => "bash",
+        ToolCall::Write { .. } => "write",
+        // An unknown tool or shape is allowed. It is not recorded as a
+        // fail-open: a coalesced handler sees every call of a tool, and
+        // counting those would trip the breaker on a healthy session.
+        ToolCall::Other { .. } => return Ok(HookOutput::silent()),
+    };
+    let (findings, commands): (Vec<Finding>, Vec<SimpleCommand>) = match tool_call {
+        ToolCall::Bash { command } => {
+            let lexed = ratchet_shell::lex(&command);
+            // A handler started for `Bash(<program> *)` answers for that
+            // program's commands only; the handlers of the other programs
+            // in a compound command answer for theirs, so no finding is
+            // reported (or logged) twice.
+            let commands: Vec<SimpleCommand> = match ctx.pattern {
+                Some(program) => lexed.commands.iter().filter(|c| c.program == program).cloned().collect(),
+                None => lexed.commands.clone(),
+            };
+            let findings = action::evaluate_command(ctx.plan, &commands);
+            // Part of the line could not be followed (dynamic program,
+            // unterminated quote, over a cap). The call proceeds; the gap is
+            // recorded so `status` can show it. Not a fail-open: it must not
+            // trip the breaker.
+            if lexed.is_opaque() && !findings.iter().any(|f| f.level == Level::Enforce) {
+                let reasons: Vec<String> = lexed.opaque.iter().map(|o| format!("{o:?}")).collect();
+                log_event(
+                    ctx,
+                    EventKind::Deferral,
+                    session_id,
+                    HookEventName::PreToolUse,
+                    None,
+                    format!("opaque command ({})", reasons.join(", ")),
+                );
             }
-            ToolCall::Write { tool, file_path } => {
-                let cwd = if input.cwd.is_empty() { ctx.root } else { Path::new(&input.cwd) };
-                let findings = match paths::repo_relative(ctx.root, cwd, &file_path) {
-                    Some(rel) => {
-                        let mut findings = action::evaluate_write(ctx.plan, &tool, &rel);
-                        // One handler per glob: the first matching glob of a
-                        // rule owns its finding.
-                        if let Some(glob) = ctx.pattern {
-                            findings.retain(|f| {
-                                ctx.plan.rule(&f.rule_id).and_then(|r| action::first_write_glob(r, &rel)) == Some(glob)
-                            });
-                        }
-                        findings
+            (findings, commands)
+        }
+        ToolCall::Write { tool, file_path } => {
+            let cwd = if input.cwd.is_empty() { ctx.root } else { Path::new(&input.cwd) };
+            let findings = match paths::repo_relative(ctx.root, cwd, &file_path) {
+                Some(rel) => {
+                    let mut findings = action::evaluate_write(ctx.plan, &tool, &rel);
+                    // One handler per glob: the first matching glob of a
+                    // rule owns its finding.
+                    if let Some(glob) = ctx.pattern {
+                        findings.retain(|f| {
+                            ctx.plan.rule(&f.rule_id).and_then(|r| action::first_write_glob(r, &rel)) == Some(glob)
+                        });
                     }
-                    None => Vec::new(),
-                };
-                (findings, Vec::new())
-            }
-            // An unknown tool or shape is allowed. It is not recorded as a
-            // fail-open: a coalesced handler sees every call of a tool, and
-            // counting those would trip the breaker on a healthy session.
-            ToolCall::Other { .. } => return Ok(HookOutput::silent()),
-        };
+                    findings
+                }
+                None => Vec::new(),
+            };
+            (findings, Vec::new())
+        }
+        ToolCall::Other { .. } => unreachable!(),
+    };
     if findings.is_empty() {
+        if !ctx.quiet {
+            let _ = state::record_self_correction_if_pending(ctx.state_dir, session_id, tool_kind);
+        }
         return Ok(user_output(ctx, session_id, Vec::new()));
     }
 
-    // The session file is read only when a warn line might be due.
-    let warned: BTreeSet<String> = if findings.iter().any(|f| f.level == Level::Warn) {
-        state::load_session(ctx.state_dir, session_id).map(|s| s.warned).unwrap_or_default()
+    let has_warn = findings.iter().any(|f| f.level == Level::Warn);
+    let has_enforce = findings.iter().any(|f| f.level == Level::Enforce);
+    // Load the session file at most once, and only when needed (a warn line,
+    // an enforce deny repeat check, or an existing session with pending denies).
+    let mut session = if (has_warn || has_enforce || !ctx.quiet) && state::session_exists(ctx.state_dir, session_id) {
+        state::load_session(ctx.state_dir, session_id).unwrap_or_default()
     } else {
-        BTreeSet::new()
+        SessionState::default()
     };
-    let decision = action::decide_command_action(&findings, &warned, &commands);
+    let decision = action::decide_command_action(&findings, &session.warned, &commands);
     for finding in &findings {
         log_finding(ctx, session_id, HookEventName::PreToolUse, finding);
     }
     Ok(match decision {
-        Decision::Deny { reason } => HookOutput::deny(clip(&reason, DENY_MAX_BYTES)),
+        Decision::Deny { reason } => {
+            let mut final_reason = reason;
+            if !ctx.quiet {
+                let enforce = ordered_enforce_findings(&findings, &commands);
+                let ts = state::now_secs();
+                let mut primary_attempt = 1u32;
+                for (idx, f) in enforce.iter().enumerate() {
+                    let subject = f.path.as_deref().or(f.observed.as_deref()).unwrap_or("");
+                    let norm = ratchet_core::types::normalize_deny_subject(subject);
+                    let attempt = session.record_deny(&f.rule_id, &norm, tool_kind);
+                    let _ = state::append_session(
+                        ctx.state_dir,
+                        session_id,
+                        &SessionEntry::Deny {
+                            rule_id: f.rule_id.clone(),
+                            subject: norm,
+                            tool_kind: tool_kind.to_owned(),
+                            ts,
+                        },
+                    );
+                    if idx == 0 {
+                        primary_attempt = attempt;
+                    }
+                }
+                if primary_attempt >= 2 {
+                    if let Some(primary) = enforce.first() {
+                        final_reason = escalate_deny_reason(primary, tool_kind, primary_attempt, &final_reason);
+                    }
+                }
+            }
+            HookOutput::deny(clip(&final_reason, DENY_MAX_BYTES))
+        }
         // Not shown, so not used up: a handler the user sees warns later.
         Decision::Warn { .. } if ctx.quiet => HookOutput::silent(),
         Decision::Warn { lines } => {
             let newly: BTreeSet<&str> = findings
                 .iter()
-                .filter(|f| f.level == Level::Warn && !warned.contains(&f.rule_id))
+                .filter(|f| f.level == Level::Warn && !session.warned.contains(&f.rule_id))
                 .map(|f| f.rule_id.as_str())
                 .collect();
             for id in newly {
                 let _ = state::append_session(ctx.state_dir, session_id, &SessionEntry::Warned { key: id.to_owned() });
             }
+            if session.has_pending_correction(tool_kind) {
+                let _ = state::append_session(
+                    ctx.state_dir,
+                    session_id,
+                    &SessionEntry::SelfCorrected { tool_kind: tool_kind.to_owned(), ts: state::now_secs() },
+                );
+            }
             user_output(ctx, session_id, lines)
         }
-        Decision::Allow => user_output(ctx, session_id, Vec::new()),
+        Decision::Allow => {
+            if !ctx.quiet && session.has_pending_correction(tool_kind) {
+                let _ = state::append_session(
+                    ctx.state_dir,
+                    session_id,
+                    &SessionEntry::SelfCorrected { tool_kind: tool_kind.to_owned(), ts: state::now_secs() },
+                );
+            }
+            user_output(ctx, session_id, Vec::new())
+        }
     })
 }
 

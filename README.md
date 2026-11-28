@@ -42,6 +42,54 @@ own; `ratchet test --models` starts the agent CLIs you already have.
 The format is specified in [docs/SKILL-FORMAT.md](docs/SKILL-FORMAT.md); the
 code layout is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
+## How Ratchet Works (FAQ)
+
+- **Block or warn?**
+  Ratchet **enforces by default** out of the box so you get immediate protection
+  right after `ratchet setup` (soft/hedged sentences like *"prefer pnpm"* stay
+  capped at `warn`). During interactive `ratchet setup` you can choose
+  `[Enter] enforce`, `[w] warn`, or `[s] shadow` (or pass `--level warn|shadow`
+  to `setup`, `init`, `add`, or `propose`). Downgrade any rule anytime with
+  `ratchet demote <id> --to warn|shadow`, drop a misfiring rule to local
+  `shadow` in one command with `ratchet wrong <id>` (without touching team
+  files), or pause hooks with `RATCHET=0` / `ratchet off`.
+- **What does the agent see on a block?**
+  A concise, structured denial (≤ 600 bytes) with the blocked command/path, the
+  rule ID and verbatim quote from your guidance file, a concrete `fix:` command
+  so the agent immediately knows what to run instead, and the user-only
+  `ratchet wrong <id>` escape hatch. If a model retries the same denied action
+  in the same session, Ratchet escalates the message (`Blocked again (attempt #N)... Do not retry`)
+  and highlights the `fix:` to break retry loops.
+- **Fixed parser or LLM?**
+  Setup and linting (`ratchet setup`, `ratchet init`, `ratchet lint`) are 100%
+  deterministic and offline with zero API keys. For custom repo-specific rules
+  beyond built-in templates, pipe `ratchet propose --prompt` into any agent CLI
+  you already have and straight back into Ratchet's deterministic verifier:
+  ```sh
+  ratchet propose --prompt | claude -p | ratchet propose --stdin
+  ```
+  Ratchet checks syntax, verifies verbatim source quotes, runs every mandatory
+  `ok:` / `bad:` fixture through its real matchers, rejects invalid candidates,
+  and installs accepted ones at `level: enforce` (or `--level warn|shadow`).
+- **Deterministic rules vs. subjective prose?**
+  Mechanically checkable invariants — shell commands (`when: run`), protected
+  file writes (`when: write`), diff patterns (`when: commit`), and test-run
+  freshness (`when: finish`) — become deterministic rules that run in ~2.6 ms per
+  tool call. Subjective taste and architecture judgment ("name classes after the
+  domain", "keep functions cohesive") stay plain prose; `ratchet lint` separates
+  enforceable claims from prose claims, and `ratchet test --models` benchmarks
+  whether real models follow them offline.
+- **Does it catch contradicting rules?**
+  Yes. `ratchet lint` flags both **`E005`** rule conflicts (an `ok:` example or
+  `fix:` command caught by another rule, or a `when: run` rule denying a
+  `when: finish` test command) and **`W106`** cross-file and lockfile
+  contradictions (e.g. `pnpm` vs `npm`, `uv` vs `poetry`, `vitest` vs `jest`,
+  `biome` vs `eslint`, `pytest` vs `unittest`, `ruff` vs `flake8`) across all
+  guidance files, lockfiles, and `.ratchet/checks.yaml`. `ratchet git-hook install`
+  also runs `ratchet lint` in `git pre-commit` whenever a guidance file or
+  `.ratchet/checks.yaml` is staged (blocking only on errors `E001`–`E005`, never
+  on warnings).
+
 ## Quickstart
 
 Everything below was run on a copy of `examples/orders-service`, a small
@@ -243,12 +291,15 @@ You do not have to write rules by hand before seeing value:
   without writing, `--merge` to add newly discovered rules to an already
   configured repo, `--git-hook` to install the Git `pre-commit` hook, and
   `--ci` to generate `.github/workflows/ratchet.yml`.
-- **`ratchet propose --stdin | --file <PATH> [--inline] [--dry-run] [--no-hooks]`**
-  deterministically verifies candidate ```` ```rule ```` blocks or `checks.yaml`
-  rules (with zero API keys): checks syntax, verifies verbatim source quotes
-  against repo files, and runs all inline fixtures via `ratchet-core` (requiring
-  at least one passing example). Failing or hallucinated candidates are rejected
-  with exact reasons; accepted rules are written at `level: shadow`.
+- **`ratchet propose --prompt`** / **`ratchet propose --stdin | --file <PATH> [--inline] [--dry-run] [--no-hooks]`**
+  bridges custom prose rules to any LLM you already have with zero API keys
+  inside Ratchet (`ratchet propose --prompt | claude -p | ratchet propose --stdin`).
+  `--prompt` prints a compact, self-contained prompt containing unchecked repo
+  claims, existing rule IDs, and the exact rule + `ok:` / `bad:` fixture schema.
+  `--stdin` / `--file` deterministically verifies candidate ```` ```rule ````
+  blocks or `checks.yaml` rules (syntax, verbatim source quotes, and all inline
+  fixtures via `ratchet-core`), rejects failing or hallucinated candidates with
+  exact reasons, and writes accepted rules at `level: shadow`.
 - **`ratchet try [--write <PATH>] [--json] [COMMAND...]`**
   instantly dry-runs a shell command or file write against the repo's loaded
   rules (~2 ms), showing matching rule IDs, levels, messages, suggested fixes,
@@ -550,8 +601,10 @@ commands turn that log into a promotion loop:
 ### Pre-commit and CI
 
 Install Ratchet's non-destructive Git `pre-commit` hook block (runs
-`ratchet check --staged`, respects `core.hooksPath`, preserves existing hooks,
-and detects Husky / Lefthook / pre-commit):
+`ratchet check --staged`, plus `ratchet lint` whenever a guidance/skill file or
+`.ratchet/checks.yaml` is staged — blocking only on errors `E001`–`E005`, never
+on warnings; respects `core.hooksPath`, preserves existing hooks, and detects
+Husky / Lefthook / pre-commit):
 
 ```sh
 ratchet git-hook install      # or `ratchet init --git-hook`
@@ -587,15 +640,15 @@ checks.
 | `ratchet setup [--inline] [--git-hook] [--ci] [--harness ...] [--yes] [--dry-run]` | Turnkey 1-command onboarding: quick audit, toolchain/harness detection, rule installation (or starter packs), hook sync, optional git-hook & CI, and fixture self-test. |
 | `ratchet audit [--commits N] [--no-sessions] [--json]` | Retroactive backtest over recent git commits and local agent transcripts against existing or proposed rules (works before `ratchet init`). |
 | `ratchet init [--yes] [--inline] [--dry-run] [--merge] [--git-hook] [--ci] [--no-hooks] [--harness ...] [--bin <PATH>]` | Proposes rules from existing guidance and toolchain (or starter packs on fresh repos) into `.ratchet/checks.yaml` or inline ```` ```rule ```` blocks (all `shadow`) with day-0 backtest hits, and writes hooks for auto-detected harnesses. |
-| `ratchet propose --stdin \| --file <PATH> [--inline] [--dry-run] [--no-hooks] [--harness ...]` | Deterministically verifies candidate ```` ```rule ```` blocks or `checks.yaml` rules (syntax, verbatim source quote, passing fixtures), rejects invalid candidates with reasons, and writes accepted rules at `shadow`. |
-| `ratchet try [--write <PATH>] [--json] [COMMAND...]` | Instantly dry-runs a shell command or file write against loaded rules, showing matched rules, fixes, and freshness test-run classification (exit 1 on `enforce` deny, 0 otherwise). |
+| `ratchet propose --prompt` / `--stdin \| --file <PATH> [--inline] [--dry-run] [--no-hooks] [--harness ...]` | Emits a pipe-ready LLM prompt from unchecked repo guidance (`--prompt`), or deterministically verifies candidate ```` ```rule ```` blocks / `checks.yaml` rules (syntax, verbatim source quote, passing fixtures) and installs accepted ones at `shadow`. |
+| `ratchet try [--write <PATH>] [--json] [COMMAND...]` | Instantly dry-runs a shell command or file write (without executing or modifying anything) against loaded rules, showing matched rules, fixes, and freshness test-run classification (exit 1 on `enforce` deny, 0 otherwise). |
 | `ratchet add --list` / `ratchet add <pack> [--inline [FILE]] [--level ...] [--no-hooks] [--harness ...]` | Lists or adds a curated starter pack (`git-hygiene`, `package-manager`, `tests-before-done`, `secrets`, `ts-hygiene`, `py-hygiene`, `rust-hygiene`, `go-hygiene`) to `.ratchet/checks.yaml` or inline ```` ```rule ```` blocks and syncs hooks. |
 | `ratchet lint [PATH...] [--all] [--json] [--strict] [--fix [--rules] [--dry-run]]` | Static checks on skills (above); `--all` includes non-enforceable judgment claims; `--fix` applies safe case-mismatch and indented-fence fixes; `--fix --rules` also inserts shadow ```` ```rule ```` blocks for enforceable `W102` claims. |
 | `ratchet test` | Runs every rule's inline examples through the matchers the hooks use. |
 | `ratchet test --list-models [--json]` | Lists built-in and custom (`.ratchet/models.yaml`) harnesses, aliases, and CLI availability on `PATH`. |
 | `ratchet test --models <spec,...>` | Runs the scenarios against agents (above). |
 | `ratchet sync [--harness <name\|all\|list>] [--bin <PATH>]` | Writes hooks for detected or selected harnesses (all 9 supported; comma-separated supported), stamped with the structural hook hash, and warms the hook's rule cache. |
-| `ratchet git-hook install [--force] \| status \| uninstall` | Manages Ratchet's non-destructive Git `pre-commit` hook block (`ratchet check --staged`). |
+| `ratchet git-hook install [--force] \| status \| uninstall` | Manages Ratchet's non-destructive Git `pre-commit` hook block (`ratchet check --staged`, plus `ratchet lint` when guidance files or `.ratchet/checks.yaml` are staged). |
 | `ratchet ci init [--print] [--force]` | Generates `.github/workflows/ratchet.yml` (`fetch-depth: 0`, `lint`, `test`, `check --ci`). |
 | `ratchet promote <id> [--to warn\|enforce]` / `ratchet promote --suggested [--to warn\|enforce]` | Raises a rule's level (or batch-promotes qualifying rules with hits and 0 disputes) by editing the `level:` line in the rule's block or `checks.yaml`. Refuses a rule whose examples are missing or failing, and a level above its `max_level`. |
 | `ratchet demote <id> --reason "..." [--to <level>]` | Lowers a level and records the reason next to it. |
@@ -636,6 +689,5 @@ pnpm, a network or an agent CLI.
 - AST rules and command-backed linter checks (`check: { ast | command }` in
   a `kind:` block or `checks.yaml`) are parsed, listed and skipped; an
   `enforce` rule of that type makes `check --ci` exit 3.
-- Not built: importers (permissions, pre-commit, linter configs),
-  agent-drafted rules, a Claude Code plugin, `ratchet baseline` for existing
-  violations, a pre-push hook, Windows.
+- Not built: importers (permissions, pre-commit, linter configs), a Claude Code
+  plugin, `ratchet baseline` for existing violations, a pre-push hook, Windows.

@@ -112,10 +112,10 @@ skill_sum="$(cksum < "$repo/.claude/skills/ts-service/SKILL.md")"
 
 # ---------------------------------------------------------------------------
 echo "== init --yes"
-o="$(rt init --yes)"; c=$?
-expect_code "init --yes" 0 "$c" "$o"
+o="$(rt init --yes --level shadow)"; c=$?
+expect_code "init --yes --level shadow" 0 "$c" "$o"
 expect_contains "init screen names the toolchain" 'pnpm · `pnpm test`' "$o"
-expect_contains "init screen says SHADOW" "all in SHADOW" "$o"
+expect_contains "init screen says SHADOW" "SHADOW" "$o"
 check "checks.yaml written" test -f "$repo/.ratchet/checks.yaml"
 checks="$(cat "$repo/.ratchet/checks.yaml" 2>/dev/null)"
 for id in pnpm-only no-second-lockfile no-verify no-force-push tests-fresh migrations-append-only no-skipped-tests no-module-mocking no-env-edits; do
@@ -532,7 +532,7 @@ cp "$repo2/.claude/settings.local.json" "$work/settings.orig"
 (cd "$repo2" && git add -A && git commit -q -m initial)
 rt2() { (cd "$repo2" && "$bin" "$@") 2>&1; }
 hook2() { out="$(printf '{"session_id":"r2","cwd":"%s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"%s"},"tool_use_id":"t%s"}' "$repo2" "$1" "$RANDOM" | (cd "$repo2" && "$bin" hook PreToolUse) 2>&1)"; }
-o="$(rt2 init --yes)"; c=$?
+o="$(rt2 init --yes --level shadow)"; c=$?
 expect_code "init with an existing settings file" 0 "$c" "$o"
 expect_contains "the hedged sentence is flagged" "hedged: at most warn" "$o"
 expect_contains "the cap is stored in checks.yaml" "max_level: warn" "$(cat "$repo2/.ratchet/checks.yaml")"
@@ -616,7 +616,7 @@ agy_start() { printf '{%s}' "$(agy_common "$1" SessionStart)"; }
 agy_stop()  { printf '{"continuationActive":false,"error":"","executionNum":%s,"fullyIdle":true,%s,"terminationReason":"NO_TOOL_CALL"}' "$2" "$(agy_common "$1" Stop)"; }
 step_output() { mkdir -p "$brain/.system_generated/steps/$1"; printf 'Created At: 2026-11-26T20:50:34-08:00\nCompleted At: 2026-11-26T20:50:35-08:00\nCommand exited with code %s.\n\nCommand output:\n%s\r\n' "$2" "$3" > "$brain/.system_generated/steps/$1/output.txt"; }
 
-o="$(rt4 init --yes)"; c=$?
+o="$(rt4 init --yes --level shadow)"; c=$?
 expect_code "init with .agents/ present" 0 "$c" "$o"
 expect_contains "init detects .agents/ and writes the Antigravity hooks" "Antigravity hooks written" "$o"
 check "init does not litter .claude/ on an Antigravity-only repo" test ! -e "$repo4/.claude"
@@ -722,7 +722,7 @@ expect_empty "after init then uninstall git status is empty" "$(cd "$repo4" && g
 repo5="$work/repo5"
 mkdir -p "$repo5"
 (cd "$repo5" && git init -q -b main && printf 'Always use pnpm, never npm.\n' > AGENTS.md && touch pnpm-lock.yaml && git add -A && git commit -q -m initial)
-o="$(cd "$repo5" && "$bin" init --yes --harness antigravity 2>&1)"; c=$?
+o="$(cd "$repo5" && "$bin" init --yes --level shadow --harness antigravity 2>&1)"; c=$?
 expect_code "init --harness antigravity without .agents/" 0 "$c" "$o"
 check "it created .agents/hooks.json" test -f "$repo5/.agents/hooks.json"
 check "it did not write the Claude block" test ! -e "$repo5/.claude"
@@ -1074,7 +1074,7 @@ hook8 PreToolUse "$(printf '{"session_id":"r8","cwd":"%s","hook_event_name":"Pre
 expect_contains "after withdrawal, enforce rule blocks again" '"permissionDecision":"deny"' "$out"
 
 # 5. add package-manager (in shadow), record shadow hit, check status --json & promote --suggested & log
-o="$(rt8 add package-manager)"; c=$?
+o="$(rt8 add package-manager --level shadow)"; c=$?
 expect_code "add package-manager in shadow" 0 "$c" "$o"
 hook8 PreToolUse "$(printf '{"session_id":"r8","cwd":"%s","hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"npm install zod"},"tool_use_id":"t8_4"}' "$repo8")"
 expect_empty "shadow pnpm-only does not block" "$out"
@@ -1241,7 +1241,7 @@ EOF
 rt10() { (cd "$repo10" && "$bin" "$@") 2>&1; }
 
 # 1. Codex & Cursor auto-detection, init, sync, doctor, hooks (deny & warn), and uninstall.
-o="$(rt10 init --yes)"; c=$?
+o="$(rt10 init --yes --level shadow)"; c=$?
 expect_code "codex+cursor init --yes" 0 "$c" "$o"
 expect_contains "init detects codex" "codex (.codex/)" "$o"
 expect_contains "init detects cursor" "cursor (.cursorrules)" "$o"
@@ -1364,6 +1364,8 @@ printf '# Project\n\n## Tooling\nAlways use pnpm. Never run npm, npx or yarn.\n'
 o="$(cd "$repo12" && "$bin" setup --yes --inline --git-hook --ci 2>&1)"; c=$?
 expect_code "setup --yes --inline --git-hook --ci" 0 "$c" "$o"
 expect_contains "setup prints crisp summary" "Setup complete:" "$o"
+expect_contains "setup enforces by default and shows downgrade hint" "Enforcing by default." "$o"
+check "setup inserted inline rule block at enforce" grep -q 'level: enforce' "$repo12/CLAUDE.md"
 check "setup inserted inline rule block" grep -q 'id: pnpm-only' "$repo12/CLAUDE.md"
 check "setup installed CI workflow" test -f "$repo12/.github/workflows/ratchet.yml"
 o="$(cd "$repo12" && "$bin" git-hook status 2>&1)"
@@ -1396,10 +1398,8 @@ for rel in \
   .windsurf/hooks.json; do
   check "harness all created $rel" test -f "$repo13/$rel"
 done
-o="$(rt13 promote pnpm-only --to enforce)"; c=$?
-expect_code "promote pnpm-only on 9-harness repo" 0 "$c" "$o"
-o="$(rt13 promote no-env-edits --to enforce)"; c=$?
-expect_code "promote no-env-edits on 9-harness repo" 0 "$c" "$o"
+# Default setup enforces immediately across all 9 harnesses — no promote step needed!
+check "setup --harness all enforced pnpm-only by default" grep -q 'level: enforce' "$repo13/.ratchet/checks.yaml"
 o="$(cd "$repo13" && "$bin" doctor --json)"; c=$?
 expect_code "doctor --json clean across all 9 harnesses" 0 "$c" "$o"
 expect_contains "doctor --json ok:true" '"ok":true' "$(printf '%s' "$o" | tr -d ' \n')"

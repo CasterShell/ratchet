@@ -867,7 +867,7 @@ checks:
         deny_reason(&bash(&dir, "s1", command));
     }
     // Every forbidden command of one call is named, first in command order.
-    let reason = deny_reason(&bash(&dir, "s1", "git push -f && git commit -n -m x"));
+    let reason = deny_reason(&bash(&dir, "s2", "git push -f && git commit -n -m x"));
     assert!(reason.starts_with("ratchet: blocked `git push -f`"), "{reason}");
     assert!(reason.contains("also   `git commit -n -m x` (no-verify)"), "{reason}");
     assert!(reason.len() <= DENY_MAX_BYTES);
@@ -2606,4 +2606,70 @@ fn post_tool_use_fast_path_skips_1mb_response_on_non_test_and_keeps_on_test() {
     assert_eq!(evs2.len(), 2);
     assert!(evs2[1].success, "cache-miss fallback must preserve tool_response and record pass");
     assert_eq!(stop(&dir, "s1"), HookOutput::silent());
+}
+
+#[test]
+fn repeat_deny_escalates_and_self_correction_is_counted_once() {
+    let dir = repo("antiloop", &ENFORCE);
+
+    // 1st deny: exact clean contract format (no repeat escalation prefix).
+    let first = deny_reason(&bash(&dir, "s1", "npm install lodash"));
+    assert!(first.len() <= DENY_MAX_BYTES, "{first}");
+    assert!(first.starts_with("ratchet: blocked `npm install lodash`"), "{first}");
+    assert!(!first.contains("Blocked again"), "{first}");
+    let s1 = state::load_session(&state_of(&dir), "s1").unwrap();
+    assert_eq!(s1.repeat_blocks, 0);
+    assert_eq!(s1.self_corrected, 0);
+    assert_eq!(s1.deny_count("pnpm-only", "npm install lodash"), 1);
+
+    // 2nd repeat deny of the same (rule_id, normalized_subject): escalated message + prominent fix.
+    let second = deny_reason(&bash(&dir, "s1", "npm   install  lodash"));
+    assert!(second.len() <= DENY_MAX_BYTES, "{second}");
+    assert!(
+        second.starts_with("Blocked again (attempt #2) by pnpm-only. Do not retry this command."),
+        "{second}"
+    );
+    assert!(second.contains("fix: pnpm install lodash"), "{second}");
+    assert!(second.contains("ratchet wrong pnpm-only"), "{second}");
+
+    // 3rd repeat deny increments attempt count to #3.
+    let third = deny_reason(&bash(&dir, "s1", "npm install lodash"));
+    assert!(third.len() <= DENY_MAX_BYTES, "{third}");
+    assert!(
+        third.starts_with("Blocked again (attempt #3) by pnpm-only. Do not retry this command."),
+        "{third}"
+    );
+    let s2 = state::load_session(&state_of(&dir), "s1").unwrap();
+    assert_eq!(s2.repeat_blocks, 2);
+    assert_eq!(s2.self_corrected, 0);
+
+    // A different command under the same rule starts fresh at attempt #1.
+    let other_cmd = deny_reason(&bash(&dir, "s1", "npm run build"));
+    assert!(other_cmd.starts_with("ratchet: blocked `npm run build`"), "{other_cmd}");
+
+    // An allowed Write call (different tool kind) must NOT self-correct pending Bash denies.
+    assert_eq!(edit(&dir, "s1", "src/env.ts"), HookOutput::silent());
+    assert_eq!(state::load_session(&state_of(&dir), "s1").unwrap().self_corrected, 0);
+
+    // An allowed Bash call self-corrects pending Bash rule (`pnpm-only`) ONCE.
+    assert_eq!(bash(&dir, "s1", "pnpm install lodash"), HookOutput::silent());
+    assert_eq!(bash(&dir, "s1", "pnpm run build"), HookOutput::silent());
+    let s3 = state::load_session(&state_of(&dir), "s1").unwrap();
+    assert_eq!(s3.self_corrected, 1);
+    assert_eq!(s3.repeat_blocks, 2);
+
+    // Write tool repeat deny escalates too (Edit and Write to same normalized path share key).
+    let w1 = deny_reason(&edit(&dir, "s1", ".env"));
+    assert!(w1.starts_with("ratchet: blocked `Edit .env`"), "{w1}");
+    assert!(!w1.contains("Blocked again"), "{w1}");
+    let w2 = deny_reason(&edit(&dir, "s1", "./.env"));
+    assert!(
+        w2.starts_with("Blocked again (attempt #2) by no-env-writes. Do not retry this write."),
+        "{w2}"
+    );
+    // Allowed Write call self-corrects `no-env-writes`.
+    assert_eq!(edit(&dir, "s1", "src/env.ts"), HookOutput::silent());
+    let s4 = state::load_session(&state_of(&dir), "s1").unwrap();
+    assert_eq!(s4.self_corrected, 2);
+    assert_eq!(s4.repeat_blocks, 3);
 }

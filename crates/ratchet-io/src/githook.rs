@@ -18,9 +18,14 @@ use crate::{git, state};
 pub const SENTINEL_START: &str = "# >>> ratchet pre-commit >>>";
 /// Closing sentinel marking Ratchet's managed `pre-commit` block.
 pub const SENTINEL_END: &str = "# <<< ratchet pre-commit <<<";
+/// POSIX ERE matching staged guidance/skill files and `.ratchet/checks.yaml`
+/// so the managed `pre-commit` hook runs `ratchet lint` only when a skill or
+/// rule file is part of the commit.
+pub const STAGED_LINT_PATTERN: &str = r"(^|/)(CLAUDE\.md|CLAUDE\.local\.md|AGENTS\.md|AGENT\.md|AGENTS\.override\.md|GEMINI\.md|SKILL\.md)$|(^|/)\.(claude|agents)/rules/|^\.(cursor|windsurf|amp)/rules/|^\.clinerules(/|$)|^\.(cursorrules|windsurfrules)$|^\.github/(copilot-instructions\.md|instructions/)|^\.ratchet/checks\.yaml$";
+
 /// One-line snippet recommended for external hook managers (Husky, Lefthook, pre-commit).
 pub const HOOK_SNIPPET: &str =
-    "if [ \"${RATCHET:-1}\" != \"0\" ] && command -v ratchet >/dev/null 2>&1; then ratchet check --staged; fi";
+    "if [ \"${RATCHET:-1}\" != \"0\" ] && command -v ratchet >/dev/null 2>&1; then ratchet check --staged || exit $?; if git diff --cached --name-only 2>/dev/null | grep -Eq '(^|/)(CLAUDE\\.md|CLAUDE\\.local\\.md|AGENTS\\.md|AGENT\\.md|AGENTS\\.override\\.md|GEMINI\\.md|SKILL\\.md)$|(^|/)\\.(claude|agents)/rules/|^\\.(cursor|windsurf|amp)/rules/|^\\.clinerules(/|$)|^\\.(cursorrules|windsurfrules)$|^\\.github/(copilot-instructions\\.md|instructions/)|^\\.ratchet/checks\\.yaml$'; then ratchet lint || exit $?; fi; fi";
 
 /// Installation status of Ratchet's Git `pre-commit` hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,7 +52,7 @@ pub enum InstallOutcome {
 
 fn canonical_block() -> String {
     format!(
-        "{SENTINEL_START}\nif [ \"${{RATCHET:-1}}\" != \"0\" ] && command -v ratchet >/dev/null 2>&1; then\n  ratchet check --staged || exit $?\nfi\n{SENTINEL_END}\n"
+        "{SENTINEL_START}\nif [ \"${{RATCHET:-1}}\" != \"0\" ] && command -v ratchet >/dev/null 2>&1; then\n  ratchet check --staged || exit $?\n  if git diff --cached --name-only 2>/dev/null | grep -Eq '{STAGED_LINT_PATTERN}'; then\n    ratchet lint || exit $?\n  fi\nfi\n{SENTINEL_END}\n"
     )
 }
 
@@ -400,5 +405,119 @@ mod tests {
 
         assert!(uninstall_pre_commit(&root, false).unwrap());
         assert_eq!(std::fs::read_to_string(root.join(".git/hooks/pre-commit")).unwrap(), original);
+    }
+
+    #[test]
+    fn upgrades_legacy_block_and_includes_staged_skill_lint() {
+        let root = repo("githook-upgrade");
+        let legacy = format!(
+            "#!/bin/sh\n{SENTINEL_START}\nif [ \"${{RATCHET:-1}}\" != \"0\" ] && command -v ratchet >/dev/null 2>&1; then\n  ratchet check --staged || exit $?\nfi\n{SENTINEL_END}\n"
+        );
+        write(&root, ".git/hooks/pre-commit", &legacy);
+
+        let outcome = install_pre_commit(&root, false).unwrap();
+        assert_eq!(
+            outcome,
+            InstallOutcome::Installed { path: root.join(".git/hooks/pre-commit"), created: false }
+        );
+        let text = std::fs::read_to_string(root.join(".git/hooks/pre-commit")).unwrap();
+        assert!(text.contains("ratchet check --staged || exit $?"), "{text}");
+        assert!(text.contains("git diff --cached --name-only"), "{text}");
+        assert!(text.contains("ratchet lint || exit $?"), "{text}");
+        assert!(HOOK_SNIPPET.contains("ratchet check --staged"));
+        assert!(HOOK_SNIPPET.contains("ratchet lint"));
+
+        // Second install is idempotent.
+        assert_eq!(
+            install_pre_commit(&root, false).unwrap(),
+            InstallOutcome::AlreadyInstalled { path: root.join(".git/hooks/pre-commit") }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_commit_hook_runs_lint_only_when_guidance_or_checks_staged() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = repo("githook-staged-lint");
+        run_git(&root, &["config", "user.name", "t"]);
+        run_git(&root, &["config", "user.email", "t@example.com"]);
+        write(&root, "README.md", "# hello\n");
+        run_git(&root, &["add", "README.md"]);
+        run_git(&root, &["commit", "-q", "-m", "base"]);
+
+        install_pre_commit(&root, false).unwrap();
+        let hook = root.join(".git/hooks/pre-commit");
+
+        // Fake `ratchet` on PATH that logs invocations and optionally fails `lint`.
+        let bin_dir = temp_dir("githook-fakebin");
+        let log_file = bin_dir.join("calls.log");
+        let fake_ratchet = bin_dir.join("ratchet");
+        std::fs::write(
+            &fake_ratchet,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"lint\" ] && [ \"${{FAKE_LINT_FAIL:-0}}\" = \"1\" ]; then exit 1; fi\nexit 0\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_ratchet, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path_env = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+        let run_hook = |fail_lint: bool, disable: bool| {
+            let _ = std::fs::remove_file(&log_file);
+            let mut cmd = Command::new(&hook);
+            cmd.current_dir(&root)
+                .env("PATH", &path_env)
+                .env("FAKE_LINT_FAIL", if fail_lint { "1" } else { "0" });
+            if disable {
+                cmd.env("RATCHET", "0");
+            } else {
+                cmd.env_remove("RATCHET");
+            }
+            let out = cmd.output().unwrap();
+            let logged = std::fs::read_to_string(&log_file).unwrap_or_default();
+            (out.status.code().unwrap_or(-1), logged)
+        };
+
+        // 1. Non-guidance file staged -> runs `check --staged`, does NOT run `lint`.
+        write(&root, "src/lib.rs", "pub fn ok() {}\n");
+        run_git(&root, &["add", "src/lib.rs"]);
+        let (code, logged) = run_hook(false, false);
+        assert_eq!(code, 0);
+        assert_eq!(logged.lines().collect::<Vec<_>>(), vec!["check --staged"]);
+        run_git(&root, &["reset", "-q", "HEAD", "src/lib.rs"]);
+
+        // 2. Guidance/skill/checks files staged -> runs BOTH `check --staged` and `lint`.
+        for rel in [
+            "CLAUDE.md",
+            "packages/api/AGENTS.md",
+            "GEMINI.md",
+            "skills/deploy/SKILL.md",
+            ".cursor/rules/ts.mdc",
+            ".windsurf/rules/sec.md",
+            ".github/copilot-instructions.md",
+            ".ratchet/checks.yaml",
+        ] {
+            write(&root, rel, "# test\n");
+            run_git(&root, &["add", rel]);
+            let (code, logged) = run_hook(false, false);
+            assert_eq!(code, 0, "rel={rel}");
+            assert_eq!(
+                logged.lines().collect::<Vec<_>>(),
+                vec!["check --staged", "lint"],
+                "expected lint to run for staged {rel}"
+            );
+            // Lint error (exit 1) blocks commit.
+            let (fail_code, _) = run_hook(true, false);
+            assert_eq!(fail_code, 1, "lint error should block commit for {rel}");
+            // RATCHET=0 skips everything.
+            let (off_code, off_logged) = run_hook(true, true);
+            assert_eq!(off_code, 0, "RATCHET=0 should skip hook for {rel}");
+            assert!(off_logged.is_empty(), "RATCHET=0 should not invoke ratchet: {off_logged}");
+            run_git(&root, &["reset", "-q", "HEAD", rel]);
+        }
+
+        let _ = std::fs::remove_dir_all(&bin_dir);
     }
 }

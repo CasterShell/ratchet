@@ -219,9 +219,9 @@ fn add_pack_inline_and_clean_messages_without_pack_quote_warnings() {
     assert!(!repo.dir.join(".ratchet/checks.yaml").exists());
     repo.ok(&["test"]);
 
-    // Also test explicit file target and checks.yaml `pack:` warning absence.
+    // Also test explicit file target (default level: enforce) and checks.yaml `pack:` warning absence.
     let out2 = repo.ok(&["add", "secrets", "--inline", "CLAUDE.md", "--no-hooks"]);
-    assert!(out2.contains("to CLAUDE.md (level: shadow)"), "{out2}");
+    assert!(out2.contains("to CLAUDE.md (level: enforce)"), "{out2}");
     assert!(repo.read("CLAUDE.md").contains("## no-env-edits"));
     repo.ok(&["test"]);
 

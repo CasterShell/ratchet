@@ -149,9 +149,8 @@ fn codex_and_cursor_full_lifecycle_and_hooks() {
     assert!(exclude.contains(".codex/hooks.json"), "{exclude}");
     assert!(exclude.contains(".cursor/hooks.json"), "{exclude}");
 
-    // 2. Promote rules and verify both harnesses re-sync and doctor is clean.
-    repo.ok(&["promote", "pnpm-only", "--to", "enforce"]);
-    repo.ok(&["promote", "no-verify", "--to", "warn"]);
+    // 2. Default is enforce; downgrade no-verify to warn and verify both harnesses re-sync and doctor is clean.
+    repo.ok(&["demote", "no-verify", "--to", "warn", "--reason", "exercise warn hook"]);
     let status = repo.ok(&["status"]);
     assert!(status.contains("codex hooks: in sync"), "{status}");
     assert!(status.contains("cursor hooks: in sync"), "{status}");
@@ -330,7 +329,7 @@ fn lint_fix_rules_inserts_shadow_blocks_and_relints_cleanly() {
     assert!(dry.stdout.contains("Would insert"), "{}", dry.stdout);
     assert!(!repo.read("CLAUDE.md").contains("```rule"));
 
-    // 2. Real run fixes W103 case mismatch and inserts shadow ```rule blocks.
+    // 2. Real run fixes W103 case mismatch and inserts enforced ```rule blocks.
     let applied = repo.run(&["lint", "--fix", "--rules"]);
     assert_eq!(applied.code, 0, "stdout: {}\nstderr: {}", applied.stdout, applied.stderr);
     assert!(applied.stdout.contains("Applied 1 fix"), "{}", applied.stdout);
@@ -340,7 +339,7 @@ fn lint_fix_rules_inserts_shadow_blocks_and_relints_cleanly() {
     assert!(md.contains("```rule\n"), "{md}");
     assert!(md.contains("id: pnpm-only"), "{md}");
     assert!(md.contains("id: no-verify"), "{md}");
-    assert!(md.contains("level: shadow"), "{md}");
+    assert!(md.contains("level: enforce"), "{md}");
 
     // 3. Resulting rules pass `ratchet test` and `ratchet lint`.
     repo.ok(&["test"]);
@@ -403,12 +402,11 @@ say: Do not use telnet.
 
     let checks = repo.read(".ratchet/checks.yaml");
     assert!(checks.contains("id: no-curl-sh"), "{checks}");
-    assert!(checks.contains("level: shadow"), "{checks}");
-    assert!(!checks.contains("level: enforce"), "accepted rules must be forced to shadow:\n{checks}");
+    assert!(checks.contains("level: enforce"), "accepted rules enforce by default:\n{checks}");
     assert!(!checks.contains("broken-fixture"), "rejected rule must never be written:\n{checks}");
     assert!(!checks.contains("missing-fixtures"), "rejected rule must never be written:\n{checks}");
 
-    // 2. checks.yaml candidates via --stdin: 1 valid verbatim quote, 1 hallucinated quote, 1 duplicate ID.
+    // 2. checks.yaml candidates via --stdin with --level shadow: 1 valid verbatim quote, 1 hallucinated quote, 1 duplicate ID.
     let yaml_candidates = "\
 ratchet: 1
 checks:
@@ -434,9 +432,10 @@ checks:
     message: Duplicate id.
     tests: { match: [\"curl x\"], no_match: [\"ls\"] }
 ";
-    let res2 = repo.run_stdin(&["propose", "--stdin", "--inline", "--no-hooks"], yaml_candidates);
+    let res2 = repo.run_stdin(&["propose", "--stdin", "--inline", "--level", "shadow", "--no-hooks"], yaml_candidates);
     assert_eq!(res2.code, 0, "stdout: {}\nstderr: {}", res2.stdout, res2.stderr);
     assert!(res2.stdout.contains("accept  no-prod-secrets"), "{}", res2.stdout);
+    assert!(res2.stdout.contains("level: shadow"), "{}", res2.stdout);
     assert!(res2.stdout.contains("reject  hallucinated-quote") && res2.stdout.contains("not found verbatim"), "{}", res2.stdout);
     assert!(res2.stdout.contains("reject  no-curl-sh") && res2.stdout.contains("duplicate"), "{}", res2.stdout);
 
@@ -476,7 +475,7 @@ fn try_evaluates_commands_writes_freshness_and_json() {
     repo.write("package.json", r#"{"name":"demo","scripts":{"test":"vitest run"}}"#);
     repo.commit("init");
 
-    repo.ok(&["init", "--yes", "--no-hooks"]);
+    repo.ok(&["init", "--yes", "--no-hooks", "--level", "shadow"]);
     repo.ok(&["promote", "pnpm-only", "--to", "enforce"]);
     repo.ok(&["promote", "no-env-edits", "--to", "enforce"]);
     repo.ok(&["promote", "tests-fresh", "--to", "enforce"]);

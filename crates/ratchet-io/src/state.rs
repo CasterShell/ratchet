@@ -23,8 +23,8 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
 use ratchet_core::types::{
-    Event, EventKind, Overrides, SessionEntry, SessionState, BREAKER_DISABLE_SESSIONS,
-    BREAKER_THRESHOLD, MAX_APPEND_BYTES,
+    normalize_deny_subject, Event, EventKind, Overrides, SessionEntry, SessionState,
+    BREAKER_DISABLE_SESSIONS, BREAKER_THRESHOLD, MAX_APPEND_BYTES,
 };
 use serde::de::DeserializeOwned;
 
@@ -210,14 +210,31 @@ pub fn read_events(state_dir: &Path) -> Result<Vec<Event>> {
 pub fn append_session(state_dir: &Path, session_id: &str, entry: &SessionEntry) -> Result<()> {
     let mut line = serde_json::to_vec(entry)?;
     if line.len() + 1 > MAX_APPEND_BYTES {
-        if let SessionEntry::Evidence(ev) = entry {
-            let mut ev = ev.clone();
-            ev.command = cut(&ev.command, 512).to_owned();
-            line = serde_json::to_vec(&SessionEntry::Evidence(ev))?;
+        match entry {
+            SessionEntry::Evidence(ev) => {
+                let mut ev = ev.clone();
+                ev.command = cut(&ev.command, 512).to_owned();
+                line = serde_json::to_vec(&SessionEntry::Evidence(ev))?;
+            }
+            SessionEntry::Deny { rule_id, subject, tool_kind, ts } => {
+                let compact = SessionEntry::Deny {
+                    rule_id: cut(rule_id, 64).to_owned(),
+                    subject: normalize_deny_subject(subject),
+                    tool_kind: cut(tool_kind, 16).to_owned(),
+                    ts: *ts,
+                };
+                line = serde_json::to_vec(&compact)?;
+            }
+            _ => {}
         }
     }
     line.push(b'\n');
     append_bytes(&session_file(state_dir, session_id, "jsonl"), &line)
+}
+
+/// One `stat`: true when `sessions/<session-id>.jsonl` already exists.
+pub fn session_exists(state_dir: &Path, session_id: &str) -> bool {
+    session_file(state_dir, session_id, "jsonl").symlink_metadata().is_ok()
 }
 
 /// Loads and folds a session file (`SessionState::from_entries`). A missing
@@ -225,6 +242,63 @@ pub fn append_session(state_dir: &Path, session_id: &str, entry: &SessionEntry) 
 pub fn load_session(state_dir: &Path, session_id: &str) -> Result<SessionState> {
     let entries: Vec<SessionEntry> = read_lines(&session_file(state_dir, session_id, "jsonl"))?;
     Ok(SessionState::from_entries(entries))
+}
+
+/// Records one PreToolUse enforce deny in `sessions/<session-id>.jsonl` and
+/// returns the new 1-based attempt count for `(rule_id, subject)` (`1` on
+/// first deny, `2+` on retries in the same session).
+pub fn record_session_deny(
+    state_dir: &Path,
+    session_id: &str,
+    rule_id: &str,
+    subject: &str,
+    tool_kind: &str,
+) -> Result<u32> {
+    let mut session = if session_exists(state_dir, session_id) {
+        load_session(state_dir, session_id)?
+    } else {
+        SessionState::default()
+    };
+    let normalized = normalize_deny_subject(subject);
+    let attempt = session.record_deny(rule_id, &normalized, tool_kind);
+    append_session(
+        state_dir,
+        session_id,
+        &SessionEntry::Deny {
+            rule_id: rule_id.to_owned(),
+            subject: normalized,
+            tool_kind: tool_kind.to_owned(),
+            ts: now_secs(),
+        },
+    )?;
+    Ok(attempt)
+}
+
+/// If the session has pending denied rules for `tool_kind` (`"bash"` or
+/// `"write"`), appends one `SessionEntry::SelfCorrected` entry and returns the
+/// number of distinct rules marked as self-corrected. Costs one `stat` when no
+/// session file exists (never creates state on a clean pass).
+pub fn record_self_correction_if_pending(
+    state_dir: &Path,
+    session_id: &str,
+    tool_kind: &str,
+) -> Result<u64> {
+    if !session_exists(state_dir, session_id) {
+        return Ok(0);
+    }
+    let mut session = load_session(state_dir, session_id)?;
+    if !session.has_pending_correction(tool_kind) {
+        return Ok(0);
+    }
+    let delta = session.mark_self_corrected(tool_kind);
+    if delta > 0 {
+        append_session(
+            state_dir,
+            session_id,
+            &SessionEntry::SelfCorrected { tool_kind: tool_kind.to_owned(), ts: now_secs() },
+        )?;
+    }
+    Ok(delta)
 }
 
 fn session_entries(state_dir: &Path) -> Result<Vec<fs::DirEntry>> {
@@ -642,5 +716,62 @@ mod tests {
         assert!(!breaker_tripped(&dir, "s"));
         assert_eq!(take_label(&dir, "s"), None);
         assert_eq!(load_overrides(&dir), Overrides::default());
+    }
+
+    #[test]
+    fn session_deny_repeat_cap_and_self_correction() {
+        use ratchet_core::types::MAX_RECENT_DENIES;
+
+        let dir = temp_dir("state-antiloop").join("state");
+        // Clean pass on nonexistent session: 0 self-corrections and no state created.
+        assert!(!session_exists(&dir, "s1"));
+        assert_eq!(record_self_correction_if_pending(&dir, "s1", "bash").unwrap(), 0);
+        assert!(!dir.exists(), "clean pass must not create state dir");
+
+        // 1st deny: attempt #1, repeat_blocks = 0.
+        assert_eq!(record_session_deny(&dir, "s1", "pnpm-only", "npm   install  lodash", "bash").unwrap(), 1);
+        let s = load_session(&dir, "s1").unwrap();
+        assert_eq!(s.repeat_blocks, 0);
+        assert_eq!(s.self_corrected, 0);
+        assert_eq!(s.recent_denies.len(), 1);
+        assert_eq!(s.recent_denies[0].subject, "npm install lodash");
+        assert_eq!(s.deny_count("pnpm-only", "npm install lodash"), 1);
+
+        // 2nd & 3rd identical deny (whitespace-normalized): attempt #2/#3, repeat_blocks increments.
+        assert_eq!(record_session_deny(&dir, "s1", "pnpm-only", "npm install lodash", "bash").unwrap(), 2);
+        assert_eq!(record_session_deny(&dir, "s1", "pnpm-only", "npm  install lodash", "bash").unwrap(), 3);
+        let s = load_session(&dir, "s1").unwrap();
+        assert_eq!(s.repeat_blocks, 2);
+        assert_eq!(s.deny_count("pnpm-only", "npm install lodash"), 3);
+
+        // Different tool kind ("write") must NOT self-correct a pending "bash" deny.
+        assert_eq!(record_self_correction_if_pending(&dir, "s1", "write").unwrap(), 0);
+        assert_eq!(load_session(&dir, "s1").unwrap().self_corrected, 0);
+
+        // Allowed "bash" call self-corrects pending "bash" rule ONCE.
+        assert_eq!(record_self_correction_if_pending(&dir, "s1", "bash").unwrap(), 1);
+        assert_eq!(record_self_correction_if_pending(&dir, "s1", "bash").unwrap(), 0);
+        let s = load_session(&dir, "s1").unwrap();
+        assert_eq!(s.self_corrected, 1);
+        assert_eq!(s.repeat_blocks, 2);
+        assert!(!s.has_pending_correction("bash"));
+
+        // Old/minimal SessionState JSON without new fields deserializes cleanly via #[serde(default)].
+        let legacy: SessionState = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.repeat_blocks, 0);
+        assert_eq!(legacy.self_corrected, 0);
+        assert!(legacy.recent_denies.is_empty());
+
+        // recent_denies is strictly capped at MAX_RECENT_DENIES (32).
+        for i in 0..(MAX_RECENT_DENIES + 10) {
+            record_session_deny(&dir, "cap", "pnpm-only", &format!("npm install pkg-{i}"), "bash").unwrap();
+        }
+        let capped = load_session(&dir, "cap").unwrap();
+        assert_eq!(capped.recent_denies.len(), MAX_RECENT_DENIES);
+        assert_eq!(capped.deny_count("pnpm-only", "npm install pkg-0"), 0, "oldest evicted");
+        assert_eq!(
+            capped.deny_count("pnpm-only", &format!("npm install pkg-{}", MAX_RECENT_DENIES + 9)),
+            1
+        );
     }
 }

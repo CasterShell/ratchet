@@ -19,11 +19,11 @@ use clap::{Parser, Subcommand};
     version,
     about = "Typecheck your skills.",
     after_help = "Typical workflow:\n  \
-        1. ratchet setup                  One-command onboarding: audit, install rules, sync hooks, test\n  \
-        2. ratchet try <cmd>              Dry-run a command or --write <path> against loaded rules\n  \
-        3. ratchet lint [--fix --rules]   Static-check skills and insert shadow rule blocks\n  \
-        4. ratchet status                 Review shadow hits and promote proven checks\n  \
-        5. ratchet promote <id> --to warn|enforce"
+        1. ratchet setup [--level warn|shadow]  One-command onboarding (enforces by default; downgrade anytime)\n  \
+        2. ratchet try <cmd>                    Dry-run a command or --write <path> against loaded rules\n  \
+        3. ratchet lint [--fix --rules]         Static-check skills and insert enforced rule blocks\n  \
+        4. ratchet status                       Review prevented mistakes, shadow hits, and hook sync\n  \
+        5. ratchet demote <id> --to warn|shadow Lower a rule (or `ratchet wrong <id>` to mute locally)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -59,11 +59,14 @@ pub(crate) enum CiAction {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Detect guidance and toolchain, propose checks (all in shadow), and install hooks.
+    /// Detect guidance and toolchain, propose checks (enforced by default; use --level warn|shadow to downgrade), and install hooks.
     Init {
         /// Accept all proposals without asking (non-interactive).
         #[arg(long)]
         yes: bool,
+        /// Starting level for proposed checks: enforce (default), warn, or shadow.
+        #[arg(long, value_name = "LEVEL")]
+        level: Option<String>,
         /// Write proposed rules inline as ```rule blocks in their source guidance files.
         #[arg(long)]
         inline: bool,
@@ -90,8 +93,11 @@ enum Command {
         #[arg(long)]
         ci: bool,
     },
-    /// Turnkey 1-command onboarding: audit, install rules, sync hooks, and run fixture self-test.
+    /// Turnkey 1-command onboarding: audit, install rules (enforced by default), sync hooks, and run fixture self-test.
     Setup {
+        /// Starting level for installed rules: enforce (default), warn, or shadow.
+        #[arg(long, value_name = "LEVEL")]
+        level: Option<String>,
         /// Write proposed rules inline as ```rule blocks in their source guidance files.
         #[arg(long)]
         inline: bool,
@@ -141,7 +147,7 @@ enum Command {
         /// List available starter packs.
         #[arg(long)]
         list: bool,
-        /// Starting level for added checks (shadow, warn, enforce).
+        /// Starting level for added checks: enforce (default), warn, or shadow.
         #[arg(long, value_name = "LEVEL")]
         level: Option<String>,
         /// Append rules inline as ```rule blocks to FILE (default: existing CLAUDE.md/AGENTS.md/GEMINI.md).
@@ -154,14 +160,20 @@ enum Command {
         #[arg(long, value_name = "NAME")]
         harness: Option<String>,
     },
-    /// Deterministically verify candidate rules from stdin or a file and install accepted ones at shadow.
+    /// Deterministically verify candidate rules from stdin or a file, or generate an LLM rule-authoring prompt.
     Propose {
         /// Read candidate ```rule markdown blocks or checks.yaml rules from stdin.
-        #[arg(long, conflicts_with = "file")]
+        #[arg(long, conflicts_with_all = ["file", "prompt"])]
         stdin: bool,
         /// Read candidate ```rule markdown blocks or checks.yaml rules from a file.
-        #[arg(long, value_name = "PATH", conflicts_with = "stdin")]
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["stdin", "prompt"])]
         file: Option<PathBuf>,
+        /// Print a compact, pipe-ready LLM prompt from unchecked guidance claims (pipe into an agent, then `ratchet propose --stdin`).
+        #[arg(long, conflicts_with_all = ["stdin", "file"])]
+        prompt: bool,
+        /// Starting level for accepted rules: enforce (default), warn, or shadow.
+        #[arg(long, value_name = "LEVEL")]
+        level: Option<String>,
         /// Insert accepted rules inline as ```rule blocks into their source markdown files.
         #[arg(long)]
         inline: bool,
@@ -542,27 +554,37 @@ mod tests {
         }
         assert!(parse(&["check", "--ci", "--staged"]).is_err());
 
-        match parse(&["setup", "--inline", "--git-hook", "--ci", "--harness", "claude,cursor", "--yes", "--dry-run"]).unwrap().command {
-            Command::Setup { inline, git_hook, ci, harness, yes, dry_run } => {
+        match parse(&["setup", "--level", "warn", "--inline", "--git-hook", "--ci", "--harness", "claude,cursor", "--yes", "--dry-run"]).unwrap().command {
+            Command::Setup { level, inline, git_hook, ci, harness, yes, dry_run } => {
+                assert_eq!(level.as_deref(), Some("warn"));
                 assert!(inline && git_hook && ci && yes && dry_run);
                 assert_eq!(harness.as_deref(), Some("claude,cursor"));
             }
             _ => panic!("not setup"),
         }
-        match parse(&["propose", "--stdin", "--inline", "--dry-run", "--no-hooks"]).unwrap().command {
-            Command::Propose { stdin, file, inline, dry_run, no_hooks, .. } => {
-                assert!(stdin && file.is_none() && inline && dry_run && no_hooks);
+        match parse(&["propose", "--stdin", "--level", "shadow", "--inline", "--dry-run", "--no-hooks"]).unwrap().command {
+            Command::Propose { stdin, file, prompt, level, inline, dry_run, no_hooks, .. } => {
+                assert!(stdin && file.is_none() && !prompt && inline && dry_run && no_hooks);
+                assert_eq!(level.as_deref(), Some("shadow"));
             }
             _ => panic!("not propose"),
         }
         match parse(&["propose", "--file", "rules.md"]).unwrap().command {
-            Command::Propose { stdin, file, .. } => {
-                assert!(!stdin);
+            Command::Propose { stdin, file, prompt, .. } => {
+                assert!(!stdin && !prompt);
                 assert_eq!(file.as_deref(), Some(std::path::Path::new("rules.md")));
             }
             _ => panic!("not propose"),
         }
+        match parse(&["propose", "--prompt"]).unwrap().command {
+            Command::Propose { stdin, file, prompt, .. } => {
+                assert!(!stdin && file.is_none() && prompt);
+            }
+            _ => panic!("not propose"),
+        }
         assert!(parse(&["propose", "--stdin", "--file", "rules.md"]).is_err());
+        assert!(parse(&["propose", "--prompt", "--stdin"]).is_err());
+        assert!(parse(&["propose", "--prompt", "--file", "rules.md"]).is_err());
         match parse(&["try", "--json", "git", "commit", "--no-verify"]).unwrap().command {
             Command::Try { write, json, command } => {
                 assert!(write.is_none() && json);
