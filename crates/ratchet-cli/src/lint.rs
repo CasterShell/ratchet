@@ -324,28 +324,31 @@ fn object_keys(value: &serde_json::Value, key: &str, out: &mut BTreeSet<String>)
     }
 }
 
+/// Case-exact existence check for `base.join(rel)`. On case-insensitive
+/// filesystems (macOS APFS / Windows NTFS), verifies every path component
+/// against the actual directory entries so case mismatches are still caught.
+fn path_exists_exact(base: &Path, rel: &str) -> bool {
+    if base.join(rel).symlink_metadata().is_err() {
+        return false;
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let mut cur = base.to_path_buf();
+        for comp in Path::new(rel).components() {
+            let std::path::Component::Normal(seg) = comp else { continue };
+            let Ok(entries) = std::fs::read_dir(&cur) else { return false };
+            if !entries.flatten().any(|e| e.file_name() == seg) {
+                return false;
+            }
+            cur.push(seg);
+        }
+    }
+    true
+}
+
 impl RepoFacts for DiskFacts {
     fn path_exists(&self, root: &Path, rel: &str) -> bool {
-        let Some(p) = under_root(root, rel) else { return false };
-        if p.symlink_metadata().is_err() {
-            return false;
-        }
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        {
-            // Case-insensitive filesystems (APFS/NTFS) report `scripts/Build.sh`
-            // as existing when only `scripts/build.sh` is on disk; verify exact
-            // case per component so W103/W105 catch Linux-breaking typos on macOS.
-            let mut cur = root.to_path_buf();
-            for comp in Path::new(rel).components() {
-                let std::path::Component::Normal(seg) = comp else { continue };
-                let Ok(entries) = std::fs::read_dir(&cur) else { return false };
-                if !entries.flatten().any(|e| e.file_name() == seg) {
-                    return false;
-                }
-                cur.push(seg);
-            }
-        }
-        true
+        under_root(root, rel).is_some() && path_exists_exact(root, rel)
     }
 
     fn package_scripts(&self, root: &Path) -> Option<BTreeSet<String>> {
@@ -436,7 +439,7 @@ impl RepoFacts for DiskFacts {
             if seen > MAX_SEARCH_DIRS {
                 return true;
             }
-            if dir.join(rel).symlink_metadata().is_ok() {
+            if path_exists_exact(&dir, rel) {
                 return true;
             }
             let Ok(entries) = std::fs::read_dir(&dir) else { continue };
