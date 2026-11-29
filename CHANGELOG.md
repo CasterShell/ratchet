@@ -21,4 +21,4 @@ All notable changes to Ratchet are documented in this file.
   - `ratchet lint` static skill typechecker (`E001`–`E005`, `W101`–`W107`) with `--fix` and `--fix --rules`.
   - Deterministic tool-call enforcement hooks (~1.8 ms median) across 9 coding-agent harnesses (Claude Code, Antigravity, Codex CLI, Cursor, Gemini CLI, Amp, GitHub Copilot CLI, OpenCode, Windsurf).
   - One-command onboarding (`ratchet setup`), instant dry-run (`ratchet try`), LLM-assisted proposal verification (`ratchet propose --prompt | ... | --stdin`), starter packs (`ratchet add`), historical audit (`ratchet audit`), model benchmarking (`ratchet test --models`), Git pre-commit hooks (`ratchet git-hook`), and CI anti-weakening verification (`ratchet check --ci`).
-  - Dual MIT / Apache-2.0 licensing, prebuilt release installer (`scripts/install.sh`), and comprehensive unit, integration, and end-to-end test suites.
+  - MIT license, prebuilt release installer (`scripts/install.sh`), and comprehensive unit, integration, and end-to-end test suites.

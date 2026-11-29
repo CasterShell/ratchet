@@ -51,7 +51,7 @@ jobs:
           NAME="ratchet-${TAG}-${{ matrix.target }}"
           mkdir -p "dist/${NAME}"
           cp "target/${{ matrix.target }}/release/ratchet" "dist/${NAME}/ratchet"
-          cp README.md LICENSE-MIT LICENSE-APACHE "dist/${NAME}/"
+          cp README.md LICENSE "dist/${NAME}/"
           tar -C dist -czf "${NAME}.tar.gz" "${NAME}"
 
       - name: Upload artifact

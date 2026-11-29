@@ -37,4 +37,4 @@ bash scripts/e2e.sh target/release/ratchet
 - Keep changes focused, deterministic (`BTreeMap`/`BTreeSet`), and warning-free.
 - Preserve the hook hot-path budget (< 5 ms median) and fail-open guarantees on internal errors.
 - Add unit or integration tests for new rules, lint diagnostics, harness adapters, or bug fixes.
-- Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE); contributions are submitted under the same terms.
+- Licensed under the [MIT License](LICENSE); contributions are submitted under the same terms.
