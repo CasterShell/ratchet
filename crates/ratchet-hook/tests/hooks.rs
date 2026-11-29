@@ -1451,6 +1451,10 @@ fn antigravity_process_never_exits_non_zero_or_prints_noise() {
         }
     }
     // A Stop block is JSON on exit 0 here, never exit 2.
+    // Record SessionStart before editing so `src/a.ts` is unambiguously
+    // in-session (never racing `MTIME_SLACK_MS` on loaded CI runners).
+    let start_payload = with(agy_common(&dir, "p1", "SessionStart"), json!({}));
+    assert_silent(&run_entry(&agy("SessionStart"), &start_payload, &[], &state), "SessionStart");
     write(&dir, "src/a.ts", "export const a = 5;\n");
     let stop_payload = with(agy_common(&dir, "p1", "Stop"), json!({ "executionNum": 0, "continuationActive": false }));
     let block = run_entry(&agy("Stop"), &stop_payload, &[], &state);
