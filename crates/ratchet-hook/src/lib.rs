@@ -941,8 +941,10 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
     let has_warn = findings.iter().any(|f| f.level == Level::Warn);
     let has_enforce = findings.iter().any(|f| f.level == Level::Enforce);
     // Load the session file at most once, and only when needed (a warn line,
-    // an enforce deny repeat check, or an existing session with pending denies).
-    let mut session = if (has_warn || has_enforce || !ctx.quiet) && state::session_exists(ctx.state_dir, session_id) {
+    // an enforce deny repeat check, or a pending deny awaiting self-correction).
+    let needs_session =
+        has_warn || has_enforce || (!ctx.quiet && state::has_pending_deny(ctx.state_dir, session_id));
+    let mut session = if needs_session && state::session_exists(ctx.state_dir, session_id) {
         state::load_session(ctx.state_dir, session_id).unwrap_or_default()
     } else {
         SessionState::default()
@@ -996,21 +998,25 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
                 let _ = state::append_session(ctx.state_dir, session_id, &SessionEntry::Warned { key: id.to_owned() });
             }
             if session.has_pending_correction(tool_kind) {
+                session.mark_self_corrected(tool_kind);
                 let _ = state::append_session(
                     ctx.state_dir,
                     session_id,
                     &SessionEntry::SelfCorrected { tool_kind: tool_kind.to_owned(), ts: state::now_secs() },
                 );
+                state::clear_pending_deny_if_empty(ctx.state_dir, session_id, &session);
             }
             user_output(ctx, session_id, lines)
         }
         Decision::Allow => {
             if !ctx.quiet && session.has_pending_correction(tool_kind) {
+                session.mark_self_corrected(tool_kind);
                 let _ = state::append_session(
                     ctx.state_dir,
                     session_id,
                     &SessionEntry::SelfCorrected { tool_kind: tool_kind.to_owned(), ts: state::now_secs() },
                 );
+                state::clear_pending_deny_if_empty(ctx.state_dir, session_id, &session);
             }
             user_output(ctx, session_id, Vec::new())
         }

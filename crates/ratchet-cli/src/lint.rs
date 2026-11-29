@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{anyhow, Context, Result};
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use ratchet_core::skill::{
     BlockKind, BlockRule, Code, Compiled, Diagnostic, Pos, ProseLine, Scenario, Severity, SkillFile, MAX_SKILL_BYTES,
     ROOT_FILES, RULE_INFO, SCENARIO_INFO, SKILL_FILE_NAME,
@@ -498,13 +498,15 @@ pub fn parse_make_targets(text: &str) -> Option<BTreeSet<String>> {
     Some(out)
 }
 
+type PackageInfo = (Option<BTreeSet<String>>, BTreeSet<String>);
+
 /// `RepoFacts` answers kept for the run: a guidance file asks the same
 /// questions about its repository many times. Thread-safe so per-file checks
 /// can run in parallel via `std::thread::scope`.
 struct Cached<'a> {
     inner: &'a dyn RepoFacts,
-    root_packages: Mutex<BTreeMap<PathBuf, Option<(Option<BTreeSet<String>>, BTreeSet<String>)>>>,
-    packages: Mutex<BTreeMap<PathBuf, (Option<BTreeSet<String>>, BTreeSet<String>)>>,
+    root_packages: Mutex<BTreeMap<PathBuf, Option<PackageInfo>>>,
+    packages: Mutex<BTreeMap<PathBuf, PackageInfo>>,
     makefiles: Mutex<BTreeMap<(PathBuf, String), Makefile>>,
     toolchains: Mutex<BTreeMap<PathBuf, Toolchain>>,
     migration_dirs: Mutex<BTreeMap<PathBuf, Vec<String>>>,
@@ -826,10 +828,11 @@ fn walk_guidance(dir: &Path) -> Vec<String> {
         return out;
     }
 
+    type ScanBatch = (Vec<String>, Vec<(PathBuf, String)>);
     // Phase 1: expand depth-2 directories into depth-3 work items in parallel.
     let worker_count = max_workers.min(level2.len());
     let next_l2 = AtomicUsize::new(0);
-    let phase1: Vec<(Vec<String>, Vec<(PathBuf, String)>)> = std::thread::scope(|s| {
+    let phase1: Vec<ScanBatch> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(worker_count);
         for _ in 0..worker_count {
             let work = &level2;
@@ -963,14 +966,21 @@ pub fn collect(options: &LintOptions) -> Result<LintInput> {
         }
     }
 
-    let mut unique: Vec<(PathBuf, String, bool, Option<PathBuf>)> = Vec::new();
-    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
-    for (abs, given, explicit, known_root) in found {
-        let key = std::fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
-        if seen.insert(key) {
-            unique.push((abs, given, explicit, known_root));
+    // A single discovery/walk already produces unique non-symlink paths; only
+    // canonicalize to deduplicate when multiple CLI path arguments were given.
+    let unique: Vec<(PathBuf, String, bool, Option<PathBuf>)> = if options.paths.len() > 1 {
+        let mut out = Vec::with_capacity(found.len());
+        let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+        for (abs, given, explicit, known_root) in found {
+            let key = std::fs::canonicalize(&abs).unwrap_or_else(|_| abs.clone());
+            if seen.insert(key) {
+                out.push((abs, given, explicit, known_root));
+            }
         }
-    }
+        out
+    } else {
+        found
+    };
 
     let load_one = |(abs, given, explicit, known_root): &(PathBuf, String, bool, Option<PathBuf>)| -> Result<Option<LintFile>, (String, String, bool)> {
         let text = match read_guidance(abs) {
@@ -1186,10 +1196,10 @@ fn probe_facts_dir(root: &Path, dir: &str, facts: &Cached<'_>) -> (Option<String
 
     let mut test_command = None;
     if has_pkg_json {
-        let pm = match package_manager.as_deref() {
-            Some(pm @ ("pnpm" | "yarn" | "bun" | "npm")) => pm,
-            _ => "npm",
-        };
+        let pm = package_manager
+            .as_deref()
+            .filter(|pm| matches!(*pm, "pnpm" | "yarn" | "bun" | "npm"))
+            .unwrap_or("npm");
         test_command = Some(format!("{pm} test"));
     }
     if test_command.is_none() && exists("Cargo.toml") {
@@ -1291,7 +1301,7 @@ struct PerFileResult {
 fn lint_one_file(file: &LintFile, sidecar: &[Rule], cached: &Cached<'_>) -> PerFileResult {
     let mut diagnostics = Vec::new();
     let always_loaded_tokens = if is_always_loaded(&file.file.path) {
-        (file.raw_bytes + 3) / 4
+        file.raw_bytes.div_ceil(4)
     } else {
         0
     };
@@ -1798,6 +1808,7 @@ fn block_entry_pos(file: &SkillFile, rule: &BlockRule, key: &str) -> Pos {
 ///   `when: run` rule;
 /// - a command explicitly required by a `when: finish` freshness rule that is
 ///   denied by a `when: run` rule.
+///
 /// `when: commit` rules are compared only when their `in` globs are equal or
 /// one of them has none.
 pub fn check_conflicts(input: &LintInput) -> Vec<Diagnostic> {
@@ -1960,6 +1971,9 @@ pub fn check_scenarios(input: &LintInput, scenarios: &[Scenario], strict: bool) 
 /// n; an unclosed run is literal text.
 fn code_spans(line: &str) -> Vec<(usize, &str)> {
     let bytes = line.as_bytes();
+    if !bytes.contains(&b'`') {
+        return Vec::new();
+    }
     let mut runs: Vec<(usize, usize)> = Vec::new(); // (start, length)
     let mut i = 0;
     while i < bytes.len() {
@@ -2191,6 +2205,16 @@ fn check_unchecked_claims_classified(
     check_unchecked_claims_with_prose(lint_file, &prose_lines, sidecar, tc)
 }
 
+fn absolutes_prefilter_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        RegexBuilder::new(r"(?i)(?:never|always|must|do not|required)")
+            .unicode(false)
+            .build()
+            .expect("valid absolutes prefilter regex")
+    })
+}
+
 fn check_unchecked_claims_with_prose(
     lint_file: &LintFile,
     prose: &[ProseLine],
@@ -2234,8 +2258,12 @@ fn check_unchecked_claims_with_prose(
 
     let mut out = Vec::new();
     let mut enforceable = BTreeSet::new();
+    let abs_re = absolutes_prefilter_re();
     for line in prose {
-        if covered_sections.contains(&line.section) || file.is_advice(line.section, line.line) {
+        if covered_sections.contains(&line.section)
+            || !abs_re.is_match(&line.text)
+            || file.is_advice(line.section, line.line)
+        {
             continue;
         }
         let mut from = 0;
@@ -2791,6 +2819,9 @@ fn stale_references_with_prose(file: &LintFile, prose: &[ProseLine], cached: &Ca
     let commands = describes_repo(rel);
     let mut out = Vec::new();
     for line in prose {
+        if !line.text.as_bytes().contains(&b'`') {
+            continue;
+        }
         for (at, span) in code_spans(&line.text) {
             let lead = span.len() - span.trim_start().len();
             let pos = Pos::new(line.line, col_at(&line.text, at + lead));
@@ -2921,6 +2952,9 @@ fn check_broken_links_with_prose(file: &LintFile, prose: &[ProseLine], facts: &d
     let mut out = Vec::new();
 
     for line in prose {
+        if !line.text.contains("](") && !line.text.as_bytes().contains(&b'@') {
+            continue;
+        }
         let masked = mask_code(&line.text);
 
         // 1. Markdown links: `[...](target)` (excluding external URLs, anchors, placeholders).
@@ -3132,12 +3166,16 @@ fn canonical_tool(raw: &str) -> Option<(ToolDomain, &'static str)> {
     }
 }
 
-/// Fast SIMD pre-filter: skips 99%+ of prose lines with zero allocations.
+/// Fast ASCII SIMD pre-filter: skips 99%+ of prose lines with zero allocations.
 fn tool_mention_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:pnpm|yarn|bun|npm|uv|poetry|pipenv|pip|pytest|unittest|ruff|flake8|biome|eslint|vitest|jest)\b")
-            .expect("valid tool mention regex")
+        RegexBuilder::new(
+            r"(?i)\b(?:pnpm|yarn|bun|npm|uv|poetry|pipenv|pip|pytest|unittest|ruff|flake8|biome|eslint|vitest|jest)\b",
+        )
+        .unicode(false)
+        .build()
+        .expect("valid tool mention regex")
     })
 }
 
@@ -3146,9 +3184,11 @@ fn tool_mention_re() -> &'static Regex {
 fn neg_stance_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
+        RegexBuilder::new(
             r"(?i)\b(?:(?:never|do\s+not|don't|must\s+not|mustn't|should\s+not|shouldn't)\s+(?:ever\s+)?(?:use|run)|avoid\s+(?:using|running))\s+(?:`(?P<bt>pnpm|yarn|bun|npm|uv|poetry|pipenv|pip|pytest|unittest|ruff|flake8|biome|eslint|vitest|jest)`|\*\*(?P<bold>pnpm|yarn|bun|npm|uv|poetry|pipenv|pip|pytest|unittest|ruff|flake8|biome|eslint|vitest|jest)\*\*|(?P<bare>pnpm|yarn|bun|npm|uv|poetry|pipenv|pip|pytest|unittest|ruff|flake8|biome|eslint|vitest|jest))",
         )
+        .unicode(false)
+        .build()
         .expect("valid negative stance regex")
     })
 }
@@ -3158,9 +3198,11 @@ fn neg_stance_re() -> &'static Regex {
 fn pos_stance_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(
+        RegexBuilder::new(
             r"(?i)\b(?P<verb>use|prefer)\s+(?:`(?P<bt>pnpm|yarn|bun|npm|uv|poetry|pipenv|pip|pytest|unittest|ruff|flake8|biome|eslint|vitest|jest)`|\*\*(?P<bold>pnpm|yarn|bun|npm|uv|poetry|pipenv|pip|pytest|unittest|ruff|flake8|biome|eslint|vitest|jest)\*\*|(?P<bare>pnpm|yarn|bun|npm|uv|poetry|pipenv|pip|pytest|unittest|ruff|flake8|biome|eslint|vitest|jest))",
         )
+        .unicode(false)
+        .build()
         .expect("valid positive stance regex")
     })
 }
@@ -3168,7 +3210,12 @@ fn pos_stance_re() -> &'static Regex {
 /// Comparative continuation right after `prefer <tool>`: `over`, `to`, `instead of`, `rather than`.
 fn prefer_over_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)^\s+(?:over|to|instead\s+of|rather\s+than)\b").expect("valid prefer-over regex"))
+    RE.get_or_init(|| {
+        RegexBuilder::new(r"(?i)^\s+(?:over|to|instead\s+of|rather\s+than)\b")
+            .unicode(false)
+            .build()
+            .expect("valid prefer-over regex")
+    })
 }
 
 const STANCE_CONDITIONS: &[&str] = &[
@@ -3269,14 +3316,14 @@ struct ToolchainStances {
 fn extract_toolchain_stances_from_prose(path: &str, prose: &[ProseLine]) -> ToolchainStances {
     let mut out = ToolchainStances::default();
     let mention_re = tool_mention_re();
-    let neg_re = neg_stance_re();
-    let pos_re = pos_stance_re();
-    let over_re = prefer_over_re();
 
     for line in prose {
         if !mention_re.is_match(&line.text) {
             continue;
         }
+        let neg_re = neg_stance_re();
+        let pos_re = pos_stance_re();
+        let over_re = prefer_over_re();
         let mut from = 0;
         for sentence in guidance::split_sentences(path, &line.text) {
             let Some(found) = line.text[from..].find(&sentence.text) else { continue };
@@ -3364,20 +3411,12 @@ fn extract_toolchain_stances_from_prose(path: &str, prose: &[ProseLine]) -> Tool
                     false
                 } else {
                     let last = *before_words.last().unwrap();
-                    if STANCE_PRESCRIPTIVE_LEADS.contains(&last) {
-                        true
-                    } else if before_words.len() == 1
-                        && matches!(last, "and" | "instead" | "otherwise" | "therefore" | "thus" | "then")
-                    {
-                        true
-                    } else if verb.eq_ignore_ascii_case("prefer")
-                        && over_re.is_match(&s[full.end()..])
-                        && matches!(before_words.as_slice(), ["we"] | ["you"] | ["agents"] | ["claude"] | ["codex"])
-                    {
-                        true
-                    } else {
-                        false
-                    }
+                    STANCE_PRESCRIPTIVE_LEADS.contains(&last)
+                        || (before_words.len() == 1
+                            && matches!(last, "and" | "instead" | "otherwise" | "therefore" | "thus" | "then"))
+                        || (verb.eq_ignore_ascii_case("prefer")
+                            && over_re.is_match(&s[full.end()..])
+                            && matches!(before_words.as_slice(), ["we"] | ["you"] | ["agents"] | ["claude"] | ["codex"]))
                 };
                 if !prescriptive {
                     continue;
@@ -3544,9 +3583,22 @@ fn prose_paragraphs_from_prose(prose: &[ProseLine]) -> Vec<(u32, String)> {
         if lines.is_empty() {
             return;
         }
-        let joined = lines.join(" ");
-        let norm: String = joined.split_whitespace().collect::<Vec<_>>().join(" ");
-        let words = norm.split_whitespace().count();
+        let approx_len: usize = lines.iter().map(|l| l.len() + 1).sum();
+        if approx_len < MIN_DUP_PARAGRAPH_CHARS {
+            lines.clear();
+            return;
+        }
+        let mut norm = String::with_capacity(approx_len);
+        let mut words = 0usize;
+        for line in lines.iter() {
+            for word in line.split_whitespace() {
+                if !norm.is_empty() {
+                    norm.push(' ');
+                }
+                norm.push_str(word);
+                words += 1;
+            }
+        }
         if norm.len() >= MIN_DUP_PARAGRAPH_CHARS && words >= MIN_DUP_PARAGRAPH_WORDS {
             out.push((start, norm));
         }
@@ -3813,11 +3865,10 @@ fn case_mismatch_candidate(d: &Diagnostic) -> Option<(&str, &str, bool)> {
                 let clean = rest.strip_suffix("` does not exist")?;
                 let path_part = clean.split(['#', '?']).next().unwrap_or(clean);
                 (path_part, false)
-            } else if let Some(rest) = d.message.strip_prefix("broken include `@") {
+            } else {
+                let rest = d.message.strip_prefix("broken include `@")?;
                 let tok = rest.strip_suffix("` does not exist")?;
                 (tok, true)
-            } else {
-                return None;
             }
         }
         _ => return None,
@@ -3998,8 +4049,7 @@ pub fn apply_safe_fixes(report: &LintReport, dry_run: bool) -> Result<LintFixRes
             if last_close.is_some_and(|c| open_idx <= c) {
                 continue;
             }
-            for idx in open_idx..=close_idx {
-                let line = &mut lines[idx].0;
+            for (line, _) in &mut lines[open_idx..=close_idx] {
                 if let Some(stripped) = line.strip_prefix(&indent) {
                     *line = stripped.to_owned();
                 } else if line.trim().is_empty() {

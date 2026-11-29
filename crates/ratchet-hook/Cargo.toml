@@ -1,9 +1,12 @@
 [package]
 name = "ratchet-hook"
-description = "Ratchet Claude Code hook entry points with the exit discipline."
+description = "Ratchet multi-harness hook entry points with fail-open exit discipline."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 publish.workspace = true
 
 [dependencies]

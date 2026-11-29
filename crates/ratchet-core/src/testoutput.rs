@@ -638,7 +638,7 @@ mod tests {
         let filler = "ℹ noise\n".repeat(MAX_OUTPUT_BYTES / 8);
         let long = format!("ℹ fail 3\n{filler}ℹ pass 9\nℹ fail 0\n");
         assert_eq!(one(&long, Tail), Pass);
-        assert_eq!(tail(&long).len() <= MAX_OUTPUT_BYTES, true);
+        assert!(tail(&long).len() <= MAX_OUTPUT_BYTES);
         // The cut never splits a character.
         let wide = "é".repeat(MAX_OUTPUT_BYTES);
         assert!(tail(&wide).len() <= MAX_OUTPUT_BYTES);

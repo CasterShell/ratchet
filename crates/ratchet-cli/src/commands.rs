@@ -515,10 +515,11 @@ fn sync_now(
         // `.claude/settings.local.json` is always local; for other harnesses,
         // only exclude files Ratchet created (user-owned files stay theirs).
         let should_exclude = id == HarnessId::Claude || adapter.created_by_ratchet(root);
-        if should_exclude && settings::ensure_exclude(root, adapter.hooks_rel_path())? {
-            if manifest.exclude_harnesses.insert(id) {
-                manifest_changed = true;
-            }
+        if should_exclude
+            && settings::ensure_exclude(root, adapter.hooks_rel_path())?
+            && manifest.exclude_harnesses.insert(id)
+        {
+            manifest_changed = true;
         }
         if !quiet {
             let verb = if report.changed { "written" } else { "unchanged" };
@@ -1004,10 +1005,10 @@ fn detect_toolchain_fast(root: &Path, need_migrations: bool) -> detect::Toolchai
             .and_then(|t| t.as_str())
         {
             if !script.trim().is_empty() && !script.contains("no test specified") {
-                let pm = match package_manager.as_deref() {
-                    Some(pm @ ("pnpm" | "yarn" | "bun" | "npm")) => pm,
-                    _ => "npm",
-                };
+                let pm = package_manager
+                    .as_deref()
+                    .filter(|pm| matches!(*pm, "pnpm" | "yarn" | "bun" | "npm"))
+                    .unwrap_or("npm");
                 test_command = Some(format!("{pm} test"));
             }
         }
@@ -1368,11 +1369,13 @@ fn prose_comments(left: &[LeftAsProse]) -> Vec<String> {
     out
 }
 
+type InlineWriteOutcome = (Vec<(String, usize)>, Vec<Rule>);
+
 /// Inserts proposed rules inline as ```` ```rule ```` blocks into their source
 /// markdown files. Returns `(files_written, fallback_rules)` where any rule
 /// whose source is not a scanned guidance file (or failed safe insertion) is
 /// returned in `fallback_rules`.
-fn write_inline_proposals(root: &Path, rules: &[Rule]) -> Result<(Vec<(String, usize)>, Vec<Rule>)> {
+fn write_inline_proposals(root: &Path, rules: &[Rule]) -> Result<InlineWriteOutcome> {
     let mut by_file: BTreeMap<String, Vec<&Rule>> = BTreeMap::new();
     let mut fallback: Vec<Rule> = Vec::new();
     for r in rules {
@@ -3365,10 +3368,10 @@ fn uninstall(keep_rules: bool) -> Result<i32> {
             done.push(msg);
         }
     }
-    if manifest.git_hook_installed {
-        if githook::uninstall_pre_commit(&root, manifest.git_hook_created)? {
-            done.push("git pre-commit hook block removed".to_string());
-        }
+    if manifest.git_hook_installed
+        && githook::uninstall_pre_commit(&root, manifest.git_hook_created)?
+    {
+        done.push("git pre-commit hook block removed".to_string());
     }
     let mut lines = 0;
     for &adapter in harness::all() {

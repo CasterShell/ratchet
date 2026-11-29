@@ -10,7 +10,7 @@
   <a href="https://github.com/itsthecsguy/ratchet/actions/workflows/ci.yml"><img src="https://github.com/itsthecsguy/ratchet/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/itsthecsguy/ratchet/releases"><img src="https://img.shields.io/badge/version-v0.1.0-2f81f7.svg" alt="Version v0.1.0" /></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0" /></a>
-  <img src="https://img.shields.io/badge/binary-5.1%20MB%20Rust-10b981.svg" alt="5.1 MB Rust binary" />
+  <img src="https://img.shields.io/badge/binary-4.95%20MB%20Rust-10b981.svg" alt="4.95 MB Rust binary" />
 </p>
 
 # Ratchet
@@ -19,7 +19,7 @@
 
 - **Typecheck skills (`ratchet lint`)** — catches unchecked claims (`W102`), stale paths/scripts (`W103`), broken links (`W105`), and cross-file or lockfile contradictions (`E005`, `W106`) in ~36 ms on a 35k-file repo.
 - **Enforce deterministically (`~1.8 ms`)** — blocks forbidden commands, protected writes, diff patterns, and skipped test runs *before* they happen, returning a concrete `fix:` command to the agent.
-- **Zero lock-in, zero API keys** — single 5.1 MB Rust binary, offline by default, works with ordinary markdown files and 9 coding-agent harnesses + Git pre-commit + CI.
+- **Zero lock-in, zero API keys** — single 4.95 MB Rust binary, offline by default, works with ordinary markdown files and 9 coding-agent harnesses + Git pre-commit + CI.
 
 ````markdown
 ## pnpm-only
@@ -43,9 +43,11 @@ bad:  npm install
 ### Install
 
 ```sh
+# Prebuilt release binary (Linux x86_64, macOS arm64/x86_64, SHA-256 verified):
+curl -fsSL https://raw.githubusercontent.com/itsthecsguy/ratchet/main/scripts/install.sh | sh
+
+# Or build from source (Rust 1.82+):
 cargo install --path crates/ratchet-cli
-# or build from source:
-cargo build --release && export PATH="$PWD/target/release:$PATH"
 ```
 
 ### 1. Typecheck your existing skills
@@ -151,11 +153,12 @@ allow (no rules matched) [dry-run — command not executed]
 - **Code Architecture:** [ARCHITECTURE.md](ARCHITECTURE.md)
 
 ```sh
+cargo clippy --workspace --all-targets -- -D warnings
 RUSTFLAGS="-D warnings" cargo test --workspace   # 529 unit & integration tests
-cargo build --release                            # target/release/ratchet (~5.1 MB)
+cargo build --release                            # target/release/ratchet (~4.95 MB)
 bash scripts/e2e.sh target/release/ratchet       # 546 end-to-end checks across all 9 harnesses
 ```
 
 ## License
 
-Dual-licensed under **MIT** or **Apache-2.0**.
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

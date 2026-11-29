@@ -1,9 +1,12 @@
 [package]
 name = "ratchet-io"
-description = "Ratchet IO: git children, state directory, settings.local.json."
+description = "Ratchet IO: git children, state directory, plan cache, and multi-harness hook adapters."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 publish.workspace = true
 
 [dependencies]

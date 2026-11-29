@@ -234,11 +234,10 @@ fn translate_value(event: HookEventName, payload: &Value) -> Option<(HookEventNa
                 } else {
                     return None;
                 }
-            } else if let Some(path) = non_empty_str(payload, "file_path") {
+            } else {
+                let path = non_empty_str(payload, "file_path")?;
                 out["tool_name"] = json!("Write");
                 out["tool_input"] = json!({ "file_path": path });
-            } else {
-                return None;
             }
             out["tool_use_id"] = json!(non_empty_str(payload, "tool_use_id"));
             HookEventName::PreToolUse

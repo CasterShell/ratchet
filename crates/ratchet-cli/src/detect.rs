@@ -455,10 +455,10 @@ fn probe_dir(dir: &Path, rel_prefix: &str) -> DirProbe {
         .and_then(|t| t.as_str())
     {
         if !script.trim().is_empty() && !script.contains("no test specified") {
-            let pm = match package_manager.as_deref() {
-                Some(pm @ ("pnpm" | "yarn" | "bun" | "npm")) => pm,
-                _ => "npm",
-            };
+            let pm = package_manager
+                .as_deref()
+                .filter(|pm| matches!(*pm, "pnpm" | "yarn" | "bun" | "npm"))
+                .unwrap_or("npm");
             test_command = Some(format!("{pm} test"));
         }
     }

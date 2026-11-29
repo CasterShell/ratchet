@@ -129,7 +129,7 @@ fn neg_verb_then_target(
             .rfind(['.', ';', ':', '(', ')'])
             .map(|idx| idx + 1)
             .unwrap_or(0);
-        if !neg_re.is_match(before[clause_start..].as_bytes()) {
+        if !neg_re.is_match(&before.as_bytes()[clause_start..]) {
             continue;
         }
         let after = &text[vm.end()..];
@@ -291,8 +291,10 @@ fn strs(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
 
-/// Package managers this catalogue knows: (name, banned programs, suggestions).
-fn manager_table(pm: &str) -> Option<(Vec<&'static str>, Vec<(&'static str, &'static str)>)> {
+type ManagerRules = (Vec<&'static str>, Vec<(&'static str, &'static str)>);
+
+/// Package managers this catalogue knows: (banned programs, suggestions).
+fn manager_table(pm: &str) -> Option<ManagerRules> {
     Some(match pm {
         "pnpm" => (
             vec!["npm", "npx", "yarn"],
@@ -1712,17 +1714,45 @@ pub fn propose(sentences: &[Sentence], tc: &Toolchain) -> Proposals {
 }
 
 /// Classifies one prose sentence against the catalogue. Returns the first
-/// proposed check when the sentence is enforceable by a built-in template.
+/// proposed check when the sentence is enforceable by a built-in template,
+/// short-circuiting as soon as a pack matches (without constructing
+/// `LeftAsProse`).
 pub fn match_enforceable_sentence(source: &str, line: u32, text: &str, tc: &Toolchain) -> Option<Proposal> {
-    let s = Sentence {
+    let sentences = [Sentence {
         source: source.to_string(),
         line,
         text: text.to_string(),
         heading: None,
         normative: true,
         hedged: false,
+    }];
+    let mut b = Builder {
+        sentences: &sentences,
+        tc,
+        covered: BTreeSet::new(),
+        reasons: BTreeMap::new(),
+        ids: BTreeSet::new(),
+        out: Vec::new(),
     };
-    propose(&[s], tc).proposals.into_iter().next()
+    macro_rules! try_pack {
+        ($method:ident) => {
+            b.$method();
+            if !b.out.is_empty() {
+                return b.out.into_iter().next();
+            }
+        };
+    }
+    try_pack!(package_manager);
+    try_pack!(git_hygiene);
+    try_pack!(tests_fresh);
+    try_pack!(lockfile_edits);
+    try_pack!(migrations);
+    try_pack!(test_integrity);
+    try_pack!(secrets);
+    try_pack!(build_hygiene);
+    try_pack!(never_run);
+    try_pack!(never_use_symbol);
+    None
 }
 
 /// Renders a short, copy-pasteable ` ```rule ` suggestion (or `ratchet init`

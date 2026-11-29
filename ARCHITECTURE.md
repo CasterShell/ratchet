@@ -382,7 +382,7 @@ Mechanisms worth knowing:
 - **Observe mode.** `Overrides::force_level` in a sandbox's own state directory makes every rule `shadow` (the prose-only arm) or `enforce` (the enforced arm) for `ratchet test --models`. Only session hooks read it; CI never does.
 - **Agents run in their own process group** with a small `sh` guardian per run, so a timeout or an interrupted runner leaves no agent behind (no `unsafe`, no extra dependency).
 
-Example: `examples/orders-service` (block rules and scenarios only; the five rules of `../bench/run.py`). `examples/ts-service` is the checks.yaml form.
+Example: `examples/orders-service` (inline ```` ```rule ```` and ```` ```scenario ```` blocks). `examples/ts-service` is the `.ratchet/checks.yaml` form.
 
 ## Out of scope in this slice (TODO)
 

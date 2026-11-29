@@ -1825,7 +1825,7 @@ pub fn insert_rule_blocks(text: &str, insertions: &[(u32, String)]) -> Result<St
     }
 
     // Apply bottom-up so earlier insertions do not shift indices.
-    edits.sort_by(|a, b| b.0.cmp(&a.0));
+    edits.sort_by_key(|a| std::cmp::Reverse(a.0));
     for (insert_idx, blocks) in edits {
         if insert_idx > 0 {
             let prev = &mut lines[insert_idx - 1];

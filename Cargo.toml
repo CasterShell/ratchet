@@ -13,7 +13,10 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.82"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/itsthecsguy/ratchet"
+homepage = "https://github.com/itsthecsguy/ratchet"
 publish = false
 
 [workspace.dependencies]
@@ -27,9 +30,9 @@ serde = { version = "1", features = ["derive"] }
 # preserve_order: a rewritten settings file keeps the user's key order.
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 serde_yaml_ng = "0.10"
-regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
-globset = "0.4"
-clap = { version = "4", features = ["derive"] }
+regex = { version = "1", default-features = false, features = ["std", "perf-backtrack", "perf-cache", "perf-dfa", "perf-inline", "perf-literal", "unicode-case", "unicode-perl"] }
+globset = { version = "0.4", default-features = false }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 anyhow = "1"
 thiserror = "2"
 sha2 = "0.10"
@@ -42,9 +45,6 @@ codegen-units = 1
 strip = true
 panic = "unwind"
 debug = false
-
-[profile.release.package.regex-automata]
-opt-level = 3
 
 [profile.release.package.ratchet-core]
 opt-level = 3

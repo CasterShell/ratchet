@@ -229,12 +229,30 @@ pub fn append_session(state_dir: &Path, session_id: &str, entry: &SessionEntry) 
         }
     }
     line.push(b'\n');
-    append_bytes(&session_file(state_dir, session_id, "jsonl"), &line)
+    append_bytes(&session_file(state_dir, session_id, "jsonl"), &line)?;
+    if matches!(entry, SessionEntry::Deny { .. }) {
+        let marker = session_file(state_dir, session_id, "pending");
+        let _ = fs::write(marker, b"");
+    }
+    Ok(())
 }
 
 /// One `stat`: true when `sessions/<session-id>.jsonl` already exists.
 pub fn session_exists(state_dir: &Path, session_id: &str) -> bool {
     session_file(state_dir, session_id, "jsonl").symlink_metadata().is_ok()
+}
+
+/// One `stat`: true when the session may have a pending denied tool call
+/// awaiting self-correction (`sessions/<session-id>.pending`).
+pub fn has_pending_deny(state_dir: &Path, session_id: &str) -> bool {
+    session_file(state_dir, session_id, "pending").symlink_metadata().is_ok()
+}
+
+/// Removes the pending-deny marker once no tool kinds have pending denies.
+pub fn clear_pending_deny_if_empty(state_dir: &Path, session_id: &str, session: &SessionState) {
+    if !session.has_pending_correction("bash") && !session.has_pending_correction("write") {
+        let _ = fs::remove_file(session_file(state_dir, session_id, "pending"));
+    }
 }
 
 /// Loads and folds a session file (`SessionState::from_entries`). A missing
@@ -283,11 +301,12 @@ pub fn record_self_correction_if_pending(
     session_id: &str,
     tool_kind: &str,
 ) -> Result<u64> {
-    if !session_exists(state_dir, session_id) {
+    if !has_pending_deny(state_dir, session_id) {
         return Ok(0);
     }
     let mut session = load_session(state_dir, session_id)?;
     if !session.has_pending_correction(tool_kind) {
+        clear_pending_deny_if_empty(state_dir, session_id, &session);
         return Ok(0);
     }
     let delta = session.mark_self_corrected(tool_kind);
@@ -298,6 +317,7 @@ pub fn record_self_correction_if_pending(
             &SessionEntry::SelfCorrected { tool_kind: tool_kind.to_owned(), ts: now_secs() },
         )?;
     }
+    clear_pending_deny_if_empty(state_dir, session_id, &session);
     Ok(delta)
 }
 

@@ -138,7 +138,7 @@ pub fn hook_stamp(plan: &Plan) -> String {
         hasher.update([0u8]);
         hasher.update([u8::from(h.is_async)]);
         hasher.update(h.timeout_secs.to_le_bytes());
-        hasher.update([b'\n']);
+        hasher.update(*b"\n");
     }
     hasher.update(b"warn:");
     hasher.update([u8::from(has_warn)]);

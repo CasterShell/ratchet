@@ -540,7 +540,7 @@ impl<'a> PrefilterParser<'a> {
         }
 
         flush_run(&mut run, &mut candidates);
-        Ok(candidates.into_iter().max_by_key(candidate_score))
+        Ok(candidates.into_iter().max_by_key(|c| candidate_score(c)))
     }
 
     fn push_literal_char(
@@ -779,7 +779,7 @@ fn flush_run(run: &mut String, candidates: &mut Vec<Vec<String>>) {
 /// prefers literals of length >= 4 (so `husky`/`lefthook` beat `=0` and
 /// `commit` beats `git`), then fewer alternatives (1 is best), then longer
 /// minimum literal length.
-fn candidate_score(lits: &Vec<String>) -> (bool, std::cmp::Reverse<usize>, usize, usize) {
+fn candidate_score(lits: &[String]) -> (bool, std::cmp::Reverse<usize>, usize, usize) {
     let min_len = lits.iter().map(String::len).min().unwrap_or(0);
     let total_len: usize = lits.iter().map(String::len).sum();
     (min_len >= 4, std::cmp::Reverse(lits.len()), min_len, total_len)
@@ -1724,7 +1724,7 @@ mod tests {
         assert!(!rule_matches_commands(&empty, &[cmd("anything", &[])]));
         let huge = ActionMatch { pattern: Some(format!("(a{{1000}}){{1000}}{}", "b".repeat(10))), ..ActionMatch::default() };
         assert!(!rule_matches_commands(&rule("huge", Level::Enforce, huge), &[cmd("a", &[])]));
-        let bad_glob = rule("bad-glob", Level::Enforce, writes(&["src/[".into()]));
+        let bad_glob = rule("bad-glob", Level::Enforce, writes(&["src/["]));
         assert!(!rule_matches_write(&bad_glob, "src/["));
         assert!(evaluate_command(&plan(vec![empty, bad_glob]), &[cmd("x", &[])]).is_empty());
     }

@@ -252,9 +252,9 @@ fn match_family(command: &SimpleCommand, family: &str) -> Option<bool> {
         if arg == family_words[j] || alias {
             i += 1;
             j += 1;
-        } else if package_manager && j == 0 && matches!(arg, "run" | "run-script") {
-            i += 1;
-        } else if program == "cargo" && j == 0 && arg.starts_with('+') {
+        } else if (package_manager && j == 0 && matches!(arg, "run" | "run-script"))
+            || (program == "cargo" && j == 0 && arg.starts_with('+'))
+        {
             i += 1;
         } else if arg.starts_with('-') && arg != "--" {
             i += consume_flag(program, args, i, &mut scoped);
