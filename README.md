@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/itsthecsguy/ratchet/actions/workflows/ci.yml"><img src="https://github.com/itsthecsguy/ratchet/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/itsthecsguy/ratchet/releases"><img src="https://img.shields.io/github/v/release/itsthecsguy/ratchet?include_prereleases&label=version&color=0b0b0d" alt="Version" /></a>
+  <a href="https://github.com/itsthecsguy/ratchet/releases"><img src="https://img.shields.io/badge/version-v0.1.0-2f81f7.svg" alt="Version v0.1.0" /></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/binary-5.1%20MB%20Rust-10b981.svg" alt="5.1 MB Rust binary" />
 </p>
