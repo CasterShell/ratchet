@@ -327,23 +327,27 @@ fn object_keys(value: &serde_json::Value, key: &str, out: &mut BTreeSet<String>)
 /// Case-exact existence check for `base.join(rel)`. On case-insensitive
 /// filesystems (macOS APFS / Windows NTFS), verifies every path component
 /// against the actual directory entries so case mismatches are still caught.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn path_exists_exact(base: &Path, rel: &str) -> bool {
     if base.join(rel).symlink_metadata().is_err() {
         return false;
     }
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    {
-        let mut cur = base.to_path_buf();
-        for comp in Path::new(rel).components() {
-            let std::path::Component::Normal(seg) = comp else { continue };
-            let Ok(entries) = std::fs::read_dir(&cur) else { return false };
-            if !entries.flatten().any(|e| e.file_name() == seg) {
-                return false;
-            }
-            cur.push(seg);
+    let mut cur = base.to_path_buf();
+    for comp in Path::new(rel).components() {
+        let std::path::Component::Normal(seg) = comp else { continue };
+        let Ok(entries) = std::fs::read_dir(&cur) else { return false };
+        if !entries.flatten().any(|e| e.file_name() == seg) {
+            return false;
         }
+        cur.push(seg);
     }
     true
+}
+
+/// Case-exact existence check for `base.join(rel)` on case-sensitive Unix.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn path_exists_exact(base: &Path, rel: &str) -> bool {
+    base.join(rel).symlink_metadata().is_ok()
 }
 
 impl RepoFacts for DiskFacts {
