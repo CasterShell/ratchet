@@ -160,6 +160,13 @@ impl Harness {
     pub fn parse(s: &str) -> Option<Self> {
         HarnessId::parse(s).map(Self::from_id)
     }
+
+    /// True when this harness's `PreToolUse` hook contract supports a native
+    /// interactive `"ask"` prompt (`permissionDecision: "ask"` / `permission: "ask"`).
+    /// Other harnesses fall back to `deny` + `ratchet approve`.
+    pub const fn supports_native_ask(self) -> bool {
+        matches!(self, Self::Claude | Self::Cursor)
+    }
 }
 
 impl Options {
@@ -424,7 +431,7 @@ fn load_session_plan_deferred(
     arm_watchdog: bool,
     started: Instant,
     preloaded: Option<plan::PlanCache>,
-) -> anyhow::Result<plan::SessionPlan> {
+) -> anyhow::Result<(plan::SessionPlan, bool)> {
     let cached = match preloaded.or_else(|| plan::read_cache(root, state_dir)) {
         Some(cache) => cache,
         None => {
@@ -437,16 +444,17 @@ fn load_session_plan_deferred(
         }
     };
     let (plan, skipped) = match cached.result {
-        plan::CachedPlan::Missing => return Ok(plan::SessionPlan::Missing),
-        plan::CachedPlan::Invalid { why } => return Ok(plan::SessionPlan::Invalid(why)),
+        plan::CachedPlan::Missing => return Ok((plan::SessionPlan::Missing, false)),
+        plan::CachedPlan::Invalid { why } => return Ok((plan::SessionPlan::Invalid(why), false)),
         plan::CachedPlan::Ready { plan, skipped, .. } => (plan, skipped),
     };
     let overrides = state::load_overrides(state_dir);
+    let has_waivers = !overrides.waivers.is_empty() || !overrides.recent_waiver_calls.is_empty();
     let mut plan = plan.with_overrides(&overrides.wrong);
     if let Some(level) = overrides.force_level {
         plan = plan.with_forced_level(level);
     }
-    Ok(plan::SessionPlan::Ready { plan, skipped })
+    Ok((plan::SessionPlan::Ready { plan, skipped }, has_waivers))
 }
 
 const STALE_UPDATED_MSG: &str =
@@ -601,14 +609,15 @@ fn dispatch(
     // internal error: one event and one user line per session, no breaker
     // count. A single bad check is skipped and the others keep working.
     let mut config_line = None;
-    let plan = match load_session_plan_deferred(
+    let (session_plan, has_waivers) = load_session_plan_deferred(
         &root,
         &state_dir,
         event,
         arm_watchdog,
         started,
         preloaded_cache,
-    )? {
+    )?;
+    let plan = match session_plan {
         plan::SessionPlan::Missing => return Ok(HookOutput::silent()),
         plan::SessionPlan::Invalid(why) => {
             let due = state::note_config_problem(&state_dir, session_id, event.as_str(), &why);
@@ -656,6 +665,8 @@ fn dispatch(
         deadline,
         pattern: options.pattern.as_deref(),
         quiet: options.quiet,
+        harness: options.harness,
+        has_waivers,
         config_line,
         stale_line,
         arm_watchdog,
@@ -682,6 +693,10 @@ pub struct Ctx<'a> {
     pub pattern: Option<&'a str>,
     /// `Options::quiet`.
     pub quiet: bool,
+    /// Active agent harness (determines whether native `ask` prompts are supported).
+    pub harness: Harness,
+    /// True when `overrides.json` currently has at least one waiver entry.
+    pub has_waivers: bool,
     /// The "checks skipped" line, when it is still due in this session.
     pub config_line: Option<String>,
     /// The stale-hooks notice line, when it is still due in this session.
@@ -721,6 +736,7 @@ fn log_event(ctx: &Ctx<'_>, kind: EventKind, session_id: &str, surface: HookEven
 fn log_finding(ctx: &Ctx<'_>, session_id: &str, surface: HookEventName, finding: &Finding) {
     let kind = match finding.level {
         Level::Enforce => EventKind::Violation,
+        Level::Ask => EventKind::Ask,
         Level::Warn => EventKind::Warn,
         Level::Shadow => EventKind::ShadowHit,
     };
@@ -845,32 +861,45 @@ fn escalate_deny_reason(
     }
     compact.push_str("\nratchet: blocked by ");
     compact.push_str(&finding.rule_id);
-    compact.push_str("\n  wrong? tell the user; they can run `ratchet wrong ");
+    compact.push_str("\n  wrong? tell the user; they can run `ratchet approve` once or `ratchet wrong ");
     compact.push_str(&finding.rule_id);
     compact.push_str("`. Do not run it yourself.");
     render::truncate_bytes(&compact, DENY_MAX_BYTES)
 }
 
-/// Ordered, deduplicated `enforce` findings of one PreToolUse call (matching
+/// Ordered, deduplicated findings at `level` of one PreToolUse call (matching
 /// `action::decide_command_action`'s primary finding selection).
-fn ordered_enforce_findings<'a>(findings: &'a [Finding], commands: &[SimpleCommand]) -> Vec<&'a Finding> {
+fn ordered_level_findings<'a>(
+    findings: &'a [Finding],
+    commands: &[SimpleCommand],
+    predicate: impl Fn(Level) -> bool,
+) -> Vec<&'a Finding> {
     let position = |f: &Finding| {
         f.observed
             .as_deref()
             .and_then(|o| commands.iter().position(|c| c.text == o))
             .unwrap_or(usize::MAX)
     };
-    let mut enforce: Vec<&Finding> = findings.iter().filter(|f| f.level == Level::Enforce).collect();
-    enforce.sort_by(|a, b| (position(a), a.sort_key()).cmp(&(position(b), b.sort_key())));
-    enforce.dedup_by(|b, a| a.rule_id == b.rule_id && a.observed == b.observed && a.path == b.path);
-    enforce
+    let mut selected: Vec<&Finding> = findings.iter().filter(|f| predicate(f.level)).collect();
+    selected.sort_by(|a, b| (position(a), a.sort_key()).cmp(&(position(b), b.sort_key())));
+    selected.dedup_by(|b, a| a.rule_id == b.rule_id && a.observed == b.observed && a.path == b.path);
+    selected
+}
+
+/// Returns the matching command when an agent attempts to invoke `ratchet approve`
+/// itself through a Bash tool call. Human-only approvals must never be self-granted.
+fn self_approval_command(commands: &[SimpleCommand]) -> Option<&SimpleCommand> {
+    commands.iter().find(|cmd| {
+        cmd.program == "ratchet"
+            && cmd.args.iter().find(|a| !a.starts_with('-')).map(String::as_str) == Some("approve")
+    })
 }
 
 /// Lexes a Bash command or relativises a write path, evaluates action
 /// rules, records violations / warns / shadow hits in `events.jsonl`, and
-/// returns the deny, the warn `systemMessage` (once per session per rule,
-/// plus the pending label), or silence. Unknown tools and shapes are
-/// allowed. No children, no writes on a pass.
+/// returns the deny, the ask prompt, the warn `systemMessage` (once per
+/// session per rule, plus the pending label), or silence. Unknown tools and
+/// shapes are allowed. No children, no writes on a pass.
 pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<HookOutput> {
     let session_id = &input.session_id;
     let tool_call = ToolCall::from_hook_input(&input.tool_name, &input.tool_input);
@@ -885,6 +914,16 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
     let (findings, commands): (Vec<Finding>, Vec<SimpleCommand>) = match tool_call {
         ToolCall::Bash { command } => {
             let lexed = ratchet_shell::lex(&command);
+            // Unconditionally prevent an agent from self-approving blocked commands.
+            if ctx.pattern.is_none() || ctx.pattern == Some("ratchet") {
+                if let Some(cmd) = self_approval_command(&lexed.commands) {
+                    let text = render::sanitize(&cmd.text);
+                    let reason = format!(
+                        "ratchet: blocked `{text}`\n  why    Only the human can approve a blocked command. Tell the user to run `ratchet approve` (or `!ratchet approve` in Claude Code). Do not run it yourself."
+                    );
+                    return Ok(HookOutput::deny(clip(&reason, DENY_MAX_BYTES)));
+                }
+            }
             // A handler started for `Bash(<program> *)` answers for that
             // program's commands only; the handlers of the other programs
             // in a compound command answer for theirs, so no finding is
@@ -898,7 +937,7 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
             // unterminated quote, over a cap). The call proceeds; the gap is
             // recorded so `status` can show it. Not a fail-open: it must not
             // trip the breaker.
-            if lexed.is_opaque() && !findings.iter().any(|f| f.level == Level::Enforce) {
+            if lexed.is_opaque() && !findings.iter().any(|f| matches!(f.level, Level::Enforce | Level::Ask)) {
                 let reasons: Vec<String> = lexed.opaque.iter().map(|o| format!("{o:?}")).collect();
                 log_event(
                     ctx,
@@ -938,12 +977,74 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
         return Ok(user_output(ctx, session_id, Vec::new()));
     }
 
+    // Check one-shot human waivers (`ratchet approve`) ONLY when waivers exist
+    // and at least one Enforce/Ask finding would block or prompt.
+    let mut findings = findings;
+    let mut approval_lines: Vec<String> = Vec::new();
+    let has_gated = findings.iter().any(|f| matches!(f.level, Level::Enforce | Level::Ask));
+    if ctx.has_waivers && has_gated {
+        let gated = ordered_level_findings(&findings, &commands, |l| matches!(l, Level::Enforce | Level::Ask));
+        let needed: Vec<(&str, &str, &str)> = gated
+            .iter()
+            .map(|f| {
+                let subject = f.path.as_deref().or(f.observed.as_deref()).unwrap_or("");
+                (f.rule_id.as_str(), subject, tool_kind)
+            })
+            .collect();
+        let now = state::now_secs();
+        if state::consume_waiver_batch(ctx.state_dir, &needed, input.tool_use_id.as_deref(), now) {
+            let mut session_for_clear = if !ctx.quiet && state::has_pending_deny(ctx.state_dir, session_id) {
+                state::load_session(ctx.state_dir, session_id).ok()
+            } else {
+                None
+            };
+            for (rule_id, subject, _) in &needed {
+                log_event(
+                    ctx,
+                    EventKind::Approved,
+                    session_id,
+                    HookEventName::PreToolUse,
+                    Some(rule_id),
+                    (*subject).to_owned(),
+                );
+                if let Some(sess) = session_for_clear.as_mut() {
+                    let norm = ratchet_core::types::normalize_deny_subject(subject);
+                    sess.clear_pending_on_approval(rule_id, &norm);
+                    let _ = state::append_session(
+                        ctx.state_dir,
+                        session_id,
+                        &SessionEntry::Approved {
+                            rule_id: (*rule_id).to_owned(),
+                            subject: norm,
+                            tool_kind: tool_kind.to_owned(),
+                            ts: now,
+                        },
+                    );
+                }
+            }
+            if let Some(sess) = &session_for_clear {
+                state::clear_pending_deny_if_empty(ctx.state_dir, session_id, sess);
+            }
+            if let Some(&(rule_id, subject, _)) = needed.first() {
+                approval_lines.push(format!(
+                    "ratchet: allowed once via approval ({rule_id}): `{}`",
+                    render::sanitize(subject)
+                ));
+            }
+            findings.retain(|f| !matches!(f.level, Level::Enforce | Level::Ask));
+        }
+    }
+
+    if findings.is_empty() {
+        return Ok(user_output(ctx, session_id, approval_lines));
+    }
+
     let has_warn = findings.iter().any(|f| f.level == Level::Warn);
     let has_enforce = findings.iter().any(|f| f.level == Level::Enforce);
     // Load the session file at most once, and only when needed (a warn line,
     // an enforce deny repeat check, or a pending deny awaiting self-correction).
     let needs_session =
-        has_warn || has_enforce || (!ctx.quiet && state::has_pending_deny(ctx.state_dir, session_id));
+        has_warn || has_enforce || (!ctx.quiet && approval_lines.is_empty() && state::has_pending_deny(ctx.state_dir, session_id));
     let mut session = if needs_session && state::session_exists(ctx.state_dir, session_id) {
         state::load_session(ctx.state_dir, session_id).unwrap_or_default()
     } else {
@@ -957,7 +1058,7 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
         Decision::Deny { reason } => {
             let mut final_reason = reason;
             if !ctx.quiet {
-                let enforce = ordered_enforce_findings(&findings, &commands);
+                let enforce = ordered_level_findings(&findings, &commands, |l| l == Level::Enforce);
                 let ts = state::now_secs();
                 let mut primary_attempt = 1u32;
                 for (idx, f) in enforce.iter().enumerate() {
@@ -986,9 +1087,18 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
             }
             HookOutput::deny(clip(&final_reason, DENY_MAX_BYTES))
         }
+        Decision::Ask { reason } => {
+            if ctx.harness.supports_native_ask() {
+                HookOutput::ask(clip(&reason, DENY_MAX_BYTES))
+            } else {
+                let ask = ordered_level_findings(&findings, &commands, |l| l == Level::Ask);
+                let fallback = render::render_ask_fallback_all(&ask);
+                HookOutput::deny(clip(&fallback, DENY_MAX_BYTES))
+            }
+        }
         // Not shown, so not used up: a handler the user sees warns later.
         Decision::Warn { .. } if ctx.quiet => HookOutput::silent(),
-        Decision::Warn { lines } => {
+        Decision::Warn { mut lines } => {
             let newly: BTreeSet<&str> = findings
                 .iter()
                 .filter(|f| f.level == Level::Warn && !session.warned.contains(&f.rule_id))
@@ -997,7 +1107,7 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
             for id in newly {
                 let _ = state::append_session(ctx.state_dir, session_id, &SessionEntry::Warned { key: id.to_owned() });
             }
-            if session.has_pending_correction(tool_kind) {
+            if approval_lines.is_empty() && session.has_pending_correction(tool_kind) {
                 session.mark_self_corrected(tool_kind);
                 let _ = state::append_session(
                     ctx.state_dir,
@@ -1006,10 +1116,11 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
                 );
                 state::clear_pending_deny_if_empty(ctx.state_dir, session_id, &session);
             }
-            user_output(ctx, session_id, lines)
+            approval_lines.append(&mut lines);
+            user_output(ctx, session_id, approval_lines)
         }
         Decision::Allow => {
-            if !ctx.quiet && session.has_pending_correction(tool_kind) {
+            if !ctx.quiet && approval_lines.is_empty() && session.has_pending_correction(tool_kind) {
                 session.mark_self_corrected(tool_kind);
                 let _ = state::append_session(
                     ctx.state_dir,
@@ -1018,7 +1129,7 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
                 );
                 state::clear_pending_deny_if_empty(ctx.state_dir, session_id, &session);
             }
-            user_output(ctx, session_id, Vec::new())
+            user_output(ctx, session_id, approval_lines)
         }
     })
 }

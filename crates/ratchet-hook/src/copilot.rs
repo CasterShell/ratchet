@@ -20,7 +20,7 @@ use std::time::Instant;
 use ratchet_core::types::{HookEventName, HookOutput, WRITE_TOOLS};
 use serde_json::{json, Value};
 
-use crate::{handle_claude_entry, Options};
+use crate::{handle_claude_entry, Harness, Options};
 
 pub const HARNESS_ARG: &str = "copilot";
 
@@ -96,7 +96,7 @@ pub(crate) fn handle_entry(
         stamp: options.stamp.clone(),
         pattern: None,
         quiet: options.quiet,
-        harness: options.harness,
+        harness: Harness::Copilot,
     };
     let output = handle_claude_entry(inner_event, &payload, &inner, arm_watchdog, started);
     catch_unwind(AssertUnwindSafe(|| translate_output(event, &output))).unwrap_or_default()
@@ -327,7 +327,7 @@ pub fn translate_output(event: HookEventName, output: &HookOutput) -> HookOutput
         HookEventName::PreToolUse => {
             if let Ok(value) = serde_json::from_str::<Value>(&output.stdout) {
                 let specific = &value["hookSpecificOutput"];
-                if specific["permissionDecision"] == "deny" {
+                if matches!(specific["permissionDecision"].as_str(), Some("deny" | "ask")) {
                     if let Some(reason) = specific["permissionDecisionReason"]
                         .as_str()
                         .filter(|r| !r.trim().is_empty())

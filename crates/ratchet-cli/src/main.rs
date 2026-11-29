@@ -8,6 +8,7 @@ mod catalogue;
 mod commands;
 mod detect;
 mod lint;
+mod update;
 
 use std::path::PathBuf;
 
@@ -19,11 +20,12 @@ use clap::{Parser, Subcommand};
     version,
     about = "Typecheck your skills.",
     after_help = "Typical workflow:\n  \
-        1. ratchet setup [--level warn|shadow]                  One-command onboarding (enforces by default; downgrade anytime)\n  \
+        1. ratchet setup [--level ask|warn|shadow]              One-command onboarding (enforces by default; downgrade anytime)\n  \
         2. ratchet try <cmd>                                    Dry-run a command or --write <path> against loaded rules\n  \
         3. ratchet lint [--fix --rules]                         Static-check skills and insert enforced rule blocks\n  \
         4. ratchet status                                       Review prevented mistakes, shadow hits, and hook sync\n  \
-        5. ratchet demote <id> --to warn|shadow --reason \"...\"  Lower a rule (or `ratchet wrong <id>` to mute locally)"
+        5. ratchet demote <id> --to warn|shadow --reason \"...\"  Lower a rule (or `ratchet wrong <id>` to mute locally)\n  \
+        6. ratchet approve [cmd]                                Allow one blocked command once without disabling the rule"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -219,6 +221,33 @@ enum Command {
     },
     /// Dispute a check: set it to shadow on this machine at once.
     Wrong { id: String },
+    /// Allow one blocked command or file write once without turning the rule off.
+    Approve {
+        /// Approve a file write path instead of a shell command.
+        #[arg(long, value_name = "PATH", conflicts_with_all = ["command", "list", "clear"])]
+        write: Option<String>,
+        /// Scope the one-shot approval to a single rule id.
+        #[arg(long, value_name = "ID", conflicts_with_all = ["list", "clear"])]
+        rule: Option<String>,
+        /// How long the approval stays valid (default: 2m; e.g. 60s, 5m, 1h).
+        #[arg(long, value_name = "DURATION", default_value = "2m", conflicts_with_all = ["list", "clear"])]
+        ttl: String,
+        /// Number of uses before expiring (default: 1).
+        #[arg(long, value_name = "N", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=100), conflicts_with_all = ["list", "clear"])]
+        uses: u32,
+        /// List active one-shot approvals.
+        #[arg(long, conflicts_with_all = ["clear", "command"])]
+        list: bool,
+        /// Revoke all pending one-shot approvals.
+        #[arg(long, conflicts_with_all = ["list", "command"])]
+        clear: bool,
+        /// Print the approval result as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Shell command to approve once (omit to approve the most recently blocked call).
+        #[arg(value_name = "COMMAND", trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
     /// Show checks, levels, ROI summary and recorded hits.
     Status {
         /// Print the status report as JSON.
@@ -271,6 +300,21 @@ enum Command {
         /// Leave .ratchet/checks.yaml in place.
         #[arg(long)]
         keep_rules: bool,
+    },
+    /// Update ratchet to the latest (or a specified) GitHub release.
+    Update {
+        /// Check whether a newer version is available without installing it.
+        #[arg(long)]
+        check: bool,
+        /// Install a specific release tag (e.g. v0.1.1 or 0.1.1).
+        #[arg(long, value_name = "VERSION")]
+        version: Option<String>,
+        /// Re-install even if already on the target version.
+        #[arg(long)]
+        force: bool,
+        /// Print update status/result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Typecheck skills: block syntax, examples, conflicts, unchecked claims, stale references.
     Lint {

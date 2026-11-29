@@ -34,12 +34,16 @@ pub const MAX_APPEND_BYTES: usize = 4096;
 pub const MAX_RECENT_DENIES: usize = 32;
 /// Maximum byte length of a normalized deny subject stored in session state.
 pub const MAX_DENY_SUBJECT_BYTES: usize = 160;
+/// Default lifetime (in seconds) of a one-shot `ratchet approve` waiver (2 minutes).
+pub const DEFAULT_WAIVER_TTL_SECS: u64 = 120;
+/// Maximum allowed lifetime (in seconds) of a `ratchet approve` waiver (24 hours).
+pub const MAX_WAIVER_TTL_SECS: u64 = 86_400;
 
 // ---------------------------------------------------------------------------
 // Rules
 // ---------------------------------------------------------------------------
 
-/// What a violation does. Ordered: `Shadow < Warn < Enforce`.
+/// What a violation does. Ordered: `Shadow < Warn < Ask < Enforce`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Level {
@@ -47,6 +51,9 @@ pub enum Level {
     Shadow,
     /// One user-visible line, never blocks.
     Warn,
+    /// Prompts the user for one-shot approval on harnesses with native `ask`
+    /// (Claude Code, Cursor); falls back to deny + `ratchet approve` elsewhere.
+    Ask,
     /// Denies the call, blocks the finish, fails CI.
     Enforce,
 }
@@ -56,6 +63,7 @@ impl Level {
         match self {
             Level::Shadow => "shadow",
             Level::Warn => "warn",
+            Level::Ask => "ask",
             Level::Enforce => "enforce",
         }
     }
@@ -64,24 +72,25 @@ impl Level {
         match s {
             "shadow" => Some(Level::Shadow),
             "warn" => Some(Level::Warn),
+            "ask" => Some(Level::Ask),
             "enforce" => Some(Level::Enforce),
             _ => None,
         }
     }
 
-    /// The next stricter level (`enforce` stays `enforce`).
+    /// The next stricter default level (`shadow -> warn -> enforce`; `ask -> enforce`).
     pub fn stricter(self) -> Level {
         match self {
             Level::Shadow => Level::Warn,
-            _ => Level::Enforce,
+            Level::Warn | Level::Ask | Level::Enforce => Level::Enforce,
         }
     }
 
-    /// The next weaker level (`shadow` stays `shadow`).
+    /// The next weaker default level (`enforce -> warn -> shadow`; `ask -> warn`).
     pub fn weaker(self) -> Level {
         match self {
-            Level::Enforce => Level::Warn,
-            _ => Level::Shadow,
+            Level::Enforce | Level::Ask => Level::Warn,
+            Level::Warn | Level::Shadow => Level::Shadow,
         }
     }
 }
@@ -709,6 +718,9 @@ pub enum Decision {
     Allow,
     /// The call runs; each line goes to the user (`systemMessage`).
     Warn { lines: Vec<String> },
+    /// The call requires one-shot human confirmation (`permissionDecision: "ask"`
+    /// on harnesses that support it, or deny + `ratchet approve` fallback).
+    Ask { reason: String },
     /// The call is denied; `reason` goes to the model (<= 600 bytes).
     Deny { reason: String },
 }
@@ -1137,6 +1149,19 @@ impl HookOutput {
         HookOutput { exit_code: 0, stdout: v.to_string(), stderr: String::new() }
     }
 
+    /// PreToolUse ask: prompts the user interactively on harnesses that
+    /// support `permissionDecision: "ask"`, JSON on stdout, exit 0.
+    pub fn ask(reason: &str) -> HookOutput {
+        let v = serde_json::json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "ask",
+                "permissionDecisionReason": reason,
+            }
+        });
+        HookOutput { exit_code: 0, stdout: v.to_string(), stderr: String::new() }
+    }
+
     /// User-only lines: `{"systemMessage": "..."}` on stdout, exit 0. Shown
     /// to the user, costs no model tokens. Empty input gives `silent()`.
     pub fn system_message(lines: &[String]) -> HookOutput {
@@ -1324,6 +1349,16 @@ pub enum SessionEntry {
         #[serde(default)]
         ts: u64,
     },
+    /// Clears `pending_correction` for `(rule_id, subject)` when allowed via a
+    /// human `ratchet approve` waiver, without falsely crediting `self_corrected`.
+    Approved {
+        rule_id: String,
+        subject: String,
+        #[serde(default)]
+        tool_kind: String,
+        #[serde(default)]
+        ts: u64,
+    },
 }
 
 /// A session file folded into its current state.
@@ -1386,6 +1421,9 @@ impl SessionState {
                 }
                 SessionEntry::SelfCorrected { tool_kind, .. } => {
                     s.mark_self_corrected(&tool_kind);
+                }
+                SessionEntry::Approved { rule_id, subject, .. } => {
+                    s.clear_pending_on_approval(&rule_id, &subject);
                 }
             }
         }
@@ -1461,6 +1499,18 @@ impl SessionState {
         delta
     }
 
+    /// Clears `pending_correction` for a previously denied `(rule_id, subject)`
+    /// that the human explicitly approved via `ratchet approve`, without
+    /// incrementing `self_corrected`.
+    pub fn clear_pending_on_approval(&mut self, rule_id: &str, subject: &str) {
+        let norm = normalize_deny_subject(subject);
+        for entry in &mut self.recent_denies {
+            if entry.pending_correction && entry.rule_id == rule_id && entry.subject == norm {
+                entry.pending_correction = false;
+            }
+        }
+    }
+
     /// Digest recorded by the latest Stop, if any.
     pub fn last_stop_digest(&self) -> Option<&str> {
         self.stops.last().map(|s| s.digest.as_str())
@@ -1473,10 +1523,14 @@ impl SessionState {
 pub enum EventKind {
     /// An `enforce` deny or Stop block finding.
     Violation,
+    /// An `ask` prompt (or binary-harness fallback deny requiring `ratchet approve`).
+    Ask,
     /// A `warn` finding.
     Warn,
     /// A `shadow` finding ("would-block").
     ShadowHit,
+    /// A blocked/asked call allowed once via `ratchet approve`.
+    Approved,
     /// Ratchet could not decide; the call or finish proceeded.
     FailOpen,
     /// A check was left to pre-push and CI.
@@ -1504,6 +1558,49 @@ pub struct Event {
     pub detail: String,
 }
 
+/// One-shot human approval (`ratchet approve`) allowing a single blocked
+/// command or write path to pass without weakening or disabling the rule.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Waiver {
+    /// Optional rule id (`None` matches any rule blocking this exact subject).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    /// Normalized command text or repo-relative path (`normalize_deny_subject`).
+    pub subject: String,
+    /// Tool kind (`"bash"`, `"write"`, or empty for either).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool_kind: String,
+    /// Unix timestamp (seconds) when granted.
+    pub created_at: u64,
+    /// Unix timestamp (seconds) when this waiver expires.
+    pub expires_at: u64,
+    /// Remaining uses (default 1; pruned when 0).
+    pub remaining: u32,
+}
+
+impl Waiver {
+    /// True when this waiver is live at `now` and matches `(rule_id, subject, tool_kind)`.
+    pub fn matches(&self, rule_id: &str, subject: &str, tool_kind: &str, now: u64) -> bool {
+        if self.remaining == 0 || self.expires_at < now {
+            return false;
+        }
+        if let Some(expected_rule) = self.rule_id.as_deref() {
+            if expected_rule != rule_id {
+                return false;
+            }
+        }
+        if !self.tool_kind.is_empty() && !tool_kind.is_empty() && self.tool_kind != tool_kind {
+            return false;
+        }
+        self.subject == normalize_deny_subject(subject)
+    }
+
+    /// True while unexpired and with at least one remaining use.
+    pub fn is_active(&self, now: u64) -> bool {
+        self.remaining > 0 && self.expires_at >= now
+    }
+}
+
 /// `overrides.json`: machine-local switches.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Overrides {
@@ -1523,6 +1620,14 @@ pub struct Overrides {
     /// `enforce` the enforced arm. Never read by `ratchet check --ci`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force_level: Option<Level>,
+    /// Active one-shot waivers created by `ratchet approve`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waivers: Vec<Waiver>,
+    /// Bounded (at most 8) recent `"{tool_use_id}:{subject}"` keys that already
+    /// consumed a waiver, so parallel filtered handlers for the SAME single tool
+    /// call share its approval without allowing a separate concurrent call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_waiver_calls: Vec<String>,
 }
 
 #[cfg(test)]
@@ -1531,10 +1636,30 @@ mod tests {
 
     #[test]
     fn level_order_and_names() {
-        assert!(Level::Shadow < Level::Warn && Level::Warn < Level::Enforce);
+        assert!(Level::Shadow < Level::Warn && Level::Warn < Level::Ask && Level::Ask < Level::Enforce);
+        assert_eq!(Level::parse("ask"), Some(Level::Ask));
         assert_eq!(Level::parse("enforce"), Some(Level::Enforce));
         assert_eq!(Level::Enforce.weaker(), Level::Warn);
+        assert_eq!(Level::Ask.weaker(), Level::Warn);
+        assert_eq!(Level::Ask.stricter(), Level::Enforce);
         assert_eq!(Level::Shadow.stricter(), Level::Warn);
+    }
+
+    #[test]
+    fn waiver_matching_checks_subject_rule_tool_and_expiry() {
+        let w = Waiver {
+            rule_id: Some("pnpm-only".into()),
+            subject: normalize_deny_subject("npm   install  lodash"),
+            tool_kind: "bash".into(),
+            created_at: 100,
+            expires_at: 220,
+            remaining: 1,
+        };
+        assert!(w.matches("pnpm-only", "npm install lodash", "bash", 150));
+        assert!(!w.matches("other-rule", "npm install lodash", "bash", 150));
+        assert!(!w.matches("pnpm-only", "npm install express", "bash", 150));
+        assert!(!w.matches("pnpm-only", "npm install lodash", "write", 150));
+        assert!(!w.matches("pnpm-only", "npm install lodash", "bash", 221));
     }
 
     #[test]
@@ -1654,6 +1779,10 @@ mod tests {
         assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
         assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PreToolUse");
         assert_eq!(v["hookSpecificOutput"]["permissionDecisionReason"], "no");
+        let a = HookOutput::ask("confirm?");
+        let av: serde_json::Value = serde_json::from_str(&a.stdout).unwrap();
+        assert_eq!(av["hookSpecificOutput"]["permissionDecision"], "ask");
+        assert_eq!(av["hookSpecificOutput"]["permissionDecisionReason"], "confirm?");
         assert_eq!(HookOutput::stop_block("m").exit_code, 2);
         assert_eq!(HookOutput::system_message(&[]), HookOutput::silent());
     }

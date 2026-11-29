@@ -391,7 +391,7 @@ fn run_rule_errors() {
         one("when: run\ndeny: npm\nlevel: enforce\nmax_level: warn\nok: a\nbad: npm i").2,
         "level `enforce` is above `max_level: warn`"
     );
-    assert_eq!(one("when: run\ndeny: npm\nlevel: loud"), (6, 8, "unknown level `loud` (valid: shadow, warn, enforce)".into()));
+    assert_eq!(one("when: run\ndeny: npm\nlevel: loud"), (6, 8, "unknown level `loud` (valid: shadow, warn, ask, enforce)".into()));
 }
 
 #[test]
@@ -570,7 +570,7 @@ fn kind_block_errors() {
     let at = |body: &str| errors(&format!("# h\ntext.\n```rule\n{body}\n```\n"));
     assert_eq!(
         at("kind: action\nmatch: { program: [npm] }\nmessage: m"),
-        [(3, 1, "missing `level` (shadow, warn or enforce)".into())]
+        [(3, 1, "missing `level` (shadow, warn, ask or enforce)".into())]
     );
     let e = at("kind: action\nlevel: shadow\nmatch: { program: [npm] }\nmessage: m\nbogus: 1");
     assert_eq!(e.len(), 1);

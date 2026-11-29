@@ -38,13 +38,43 @@ bad:  npm install
 
 ---
 
+## How It Works
+
+**No LLM is involved in enforcement.** Ratchet hooks directly into your coding agent's native lifecycle hooks (`PreToolUse`, `PostToolUse`, `Stop`):
+
+```text
+  Your CLAUDE.md / AGENTS.md / SKILL.md
+                  │
+                  ▼  ratchet setup (compiles rules + wires native hooks)
+  Agent tries: Bash("npm test")
+                  │
+                  ▼  harness pauses BEFORE execution and pipes JSON to `ratchet`
+  ratchet (5 MB Rust binary, ~1.8 ms, 100% offline, zero API calls)
+    • lexes the shell command deterministically (even inside `sh -c`, pipes, env prefixes)
+    • matches against your rules -> returns `deny` + `fix: pnpm test`
+                  │
+                  ▼  command never executes; harness hands the error back to the model
+  Agent self-corrects: Bash("pnpm test") -> allowed
+```
+
+Rules support four enforcement levels (`shadow` < `warn` < `ask` < `enforce`):
+- **`enforce`** (default): blocks violations before execution and gives the agent a concrete `fix:` command. Need a one-time exception without turning the rule off? Run `ratchet approve` (or `!ratchet approve` in Claude Code) to allow that exact command once.
+- **`ask`**: pops the harness's native interactive `[Allow once / Deny]` confirmation prompt on Claude Code and Cursor (and falls back to deny + `ratchet approve` on binary allow/deny harnesses).
+- **`warn`**: shows a user-visible warning without blocking.
+- **`shadow`**: logs hits silently so you can measure before enforcing.
+
+---
+
 ## Quickstart
 
-### Install
+### Install & Update
 
 ```sh
 # Prebuilt release binary (Linux x86_64/arm64, macOS arm64/x86_64, SHA-256 verified):
 curl -fsSL https://raw.githubusercontent.com/itsthecsguy/ratchet/main/scripts/install.sh | sh
+
+# Update anytime to the latest release (SHA-256 verified, atomic swap):
+ratchet update
 
 # Or install from source via Git (Rust 1.82+):
 cargo install --git https://github.com/itsthecsguy/ratchet --locked ratchet-cli
@@ -137,14 +167,16 @@ allow (no rules matched) [dry-run — command not executed]
 
 | Command | Purpose |
 |---|---|
-| `ratchet setup [--level enforce\|warn\|shadow] [--inline] [--git-hook] [--ci] [--yes]` | One-command onboarding: audit, install rules, sync hooks, run fixture self-test. |
+| `ratchet setup [--level enforce\|ask\|warn\|shadow] [--inline] [--git-hook] [--ci] [--yes]` | One-command onboarding: audit, install rules, sync hooks, run fixture self-test. |
 | `ratchet lint [PATH...] [--fix [--rules]] [--strict] [--all] [--json]` | Typecheck skills (`E001–E005`, `W101–W107`) and optionally auto-fix / insert rule blocks. |
 | `ratchet try [--write <PATH>] [--json] <COMMAND>` | Instant dry-run (~2 ms) against loaded rules without executing or modifying anything. |
 | `ratchet propose --prompt \| --stdin \| --file <PATH> [--level ...]` | Generate an LLM rule prompt or deterministically verify and install candidate rules. |
 | `ratchet test [--models <spec,...> --runs N --enforce]` | Run inline `ok:`/`bad:` fixtures or benchmark scenarios against real coding agents. |
 | `ratchet add --list \| <pack> [--inline] [--level ...]` | Install curated starter packs (`git-hygiene`, `package-manager`, `secrets`, `ts-hygiene`, etc.). |
+| `ratchet approve [CMD] [--write <PATH>] [--ttl 2m] [--uses 1] [--list \| --clear]` | Allow one blocked command or file write once without turning the rule off (agent-proof). |
+| `ratchet update [--check] [--version <TAG>] [--force] [--json]` | Self-update Ratchet to the latest GitHub release (SHA-256 verified, atomic replacement). |
 | `ratchet status` / `ratchet log` / `ratchet doctor [--fix]` | Inspect prevented mistakes, self-correction telemetry, events, and hook health. |
-| `ratchet promote <id>` / `ratchet demote <id> --reason "..."` / `ratchet wrong <id>` | Raise, lower (with recorded reason for CI), or locally mute a rule. |
+| `ratchet promote <id>` / `ratchet demote <id> --to ask\|warn\|shadow --reason "..."` / `ratchet wrong <id>` | Raise, lower (`ask` prompts interactively on Claude Code & Cursor), or locally mute a rule. |
 | `ratchet git-hook install` / `ratchet ci init` / `ratchet check --ci \| --staged` | Pre-commit linting/checks, GitHub Actions workflow, and anti-weakening PR verification. |
 
 ---

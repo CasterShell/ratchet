@@ -123,7 +123,7 @@ pub fn handlers_for(plan: &Plan) -> Vec<HandlerSpec> {
 /// `shadow -> warn/enforce` flip updates it.
 pub fn hook_stamp(plan: &Plan) -> String {
     let handlers = handlers_for(plan);
-    let has_warn = plan.rules.iter().any(|r| r.is_supported() && r.level == Level::Warn);
+    let has_warn = plan.rules.iter().any(|r| r.is_supported() && matches!(r.level, Level::Warn | Level::Ask));
     let mut hasher = Sha256::new();
     for h in &handlers {
         hasher.update(h.event.as_str().as_bytes());

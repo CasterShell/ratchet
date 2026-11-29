@@ -397,7 +397,10 @@ pub fn translate_output(event: HookEventName, output: &HookOutput) -> HookOutput
             let specific = &value["hookSpecificOutput"];
             match specific["permissionDecisionReason"].as_str() {
                 // An empty reason would still deny; never send one.
-                Some(reason) if specific["permissionDecision"] == "deny" && !reason.trim().is_empty() => {
+                Some(reason)
+                    if matches!(specific["permissionDecision"].as_str(), Some("deny" | "ask"))
+                        && !reason.trim().is_empty() =>
+                {
                     print(json!({ "decision": "deny", "reason": reason }))
                 }
                 // A `systemMessage` (warn line, label): no channel for it.

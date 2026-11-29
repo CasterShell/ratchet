@@ -1139,9 +1139,14 @@ fn sync_writes_a_stamped_block_and_off_removes_it() {
     assert!(bash_handlers[0].get("async").is_none(), "enforce/warn Bash handler must be sync: {text}");
     assert_eq!(bash_handlers[0]["args"], json!(["hook", "PreToolUse", "--stamp", report.stamp.as_str()]));
 
-    // An all-shadow Bash plan registers a single unfiltered async Bash handler.
+    // An all-shadow plan registers a single unfiltered async Bash handler.
     let shadow_levels = Levels { npm: "shadow", yarn: "shadow", mock: "shadow", fresh: "shadow" };
     let shadow_dir = repo("sync-shadow", &shadow_levels);
+    let checks_path = shadow_dir.join(".ratchet/checks.yaml");
+    let all_shadow_yaml = std::fs::read_to_string(&checks_path)
+        .unwrap()
+        .replace("level: enforce", "level: shadow");
+    std::fs::write(&checks_path, all_shadow_yaml).unwrap();
     let shadow_loaded = plan::load_plan(&shadow_dir).unwrap().unwrap();
     let shadow_report = settings::sync_hooks(&shadow_dir, &shadow_loaded.plan, binary).unwrap();
     let shadow_v: Value = serde_json::from_str(

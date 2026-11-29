@@ -374,7 +374,7 @@ pub fn translate_output(event: HookEventName, output: &HookOutput) -> HookOutput
         HookEventName::PreToolUse => {
             if let Ok(value) = serde_json::from_str::<Value>(&output.stdout) {
                 let specific = &value["hookSpecificOutput"];
-                if specific["permissionDecision"] == "deny" {
+                if matches!(specific["permissionDecision"].as_str(), Some("deny" | "ask")) {
                     if let Some(reason) = specific["permissionDecisionReason"]
                         .as_str()
                         .filter(|r| !r.trim().is_empty())

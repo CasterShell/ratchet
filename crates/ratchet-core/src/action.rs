@@ -1320,6 +1320,12 @@ pub fn decide_command_action(
     if !enforce.is_empty() {
         return Decision::Deny { reason: render::render_deny_all(&enforce) };
     }
+    let mut ask: Vec<&Finding> = findings.iter().filter(|f| f.level == Level::Ask).collect();
+    ask.sort_by(|a, b| (position(a), a.sort_key()).cmp(&(position(b), b.sort_key())));
+    ask.dedup_by(|b, a| a.rule_id == b.rule_id && a.observed == b.observed && a.path == b.path);
+    if !ask.is_empty() {
+        return Decision::Ask { reason: render::render_ask_all(&ask) };
+    }
     // One line per rule: the first finding of each rule in the total order.
     let mut per_rule: BTreeMap<&str, &Finding> = BTreeMap::new();
     for f in findings.iter().filter(|f| f.level == Level::Warn && !already_warned.contains(&f.rule_id)) {
@@ -1378,6 +1384,11 @@ pub fn pre_tool_use_handlers(plan: &Plan) -> Vec<HandlerSpec> {
                         add(tool, None, shadow);
                     }
                 }
+            }
+            // Enforce/ask write rules also need a sync Bash guard so an agent
+            // cannot self-approve write blocks via `Bash("ratchet approve --write ...")`.
+            if matches!(rule.level, Level::Ask | Level::Enforce) {
+                add("Bash", None, false);
             }
         } else if CommandMatcher::validate(m) {
             add("Bash", None, shadow);
@@ -1806,16 +1817,24 @@ mod tests {
         assert!(hs[0].is_async);
 
         // Relative write globs without `**/` emit unfiltered write handlers so
-        // they safely match Claude's absolute file paths.
+        // they safely match Claude's absolute file paths, plus a sync Bash
+        // self-approval guard when enforced/ask so agents cannot run `ratchet approve`.
         let rel = plan(vec![rule("lock", Level::Enforce, writes(&["pnpm-lock.yaml"]))]);
         let hs = pre_tool_use_handlers(&rel);
-        assert_eq!(hs.len(), WRITE_TOOLS.len());
+        assert_eq!(hs.len(), WRITE_TOOLS.len() + 1);
+        assert!(hs.iter().any(|h| h.matcher.as_deref() == Some("Bash") && h.if_filter.is_none() && !h.is_async));
         assert!(hs.iter().all(|h| h.if_filter.is_none() && !h.is_async));
 
-        // More than MAX_HANDLERS_PER_TOOL `**/` write globs coalesce to one unfiltered handler per tool.
+        // Shadow-only write rules do not need a Bash guard.
+        let rel_shadow = plan(vec![rule("lock", Level::Shadow, writes(&["pnpm-lock.yaml"]))]);
+        let hs_shadow = pre_tool_use_handlers(&rel_shadow);
+        assert_eq!(hs_shadow.len(), WRITE_TOOLS.len());
+        assert!(hs_shadow.iter().all(|h| h.is_async));
+
+        // More than MAX_HANDLERS_PER_TOOL `**/` write globs coalesce to one unfiltered handler per tool (+ Bash guard).
         let globs: Vec<String> = (0..=MAX_HANDLERS_PER_TOOL).map(|i| format!("**/file{i}.txt")).collect();
         let hs = pre_tool_use_handlers(&plan(vec![rule("many-writes", Level::Enforce, ActionMatch { write: globs, ..ActionMatch::default() })]));
-        assert_eq!(hs.len(), WRITE_TOOLS.len());
+        assert_eq!(hs.len(), WRITE_TOOLS.len() + 1);
         assert!(hs.iter().all(|h| h.if_filter.is_none() && !h.is_async));
 
         // All synced shell launchers remain in WRAPPER_PROGRAMS for backwards compatibility.

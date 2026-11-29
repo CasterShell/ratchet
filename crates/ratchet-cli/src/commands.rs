@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use ratchet_core::skill::RuleOrigin;
 use ratchet_core::types::{
-    ArtifactCheck, Event, EventKind, Expect, Finding, Fixtures, Kind, Level, Plan, Rule, RuleSpec,
+    normalize_deny_subject, ArtifactCheck, Event, EventKind, Expect, Finding, Fixtures, Kind, Level,
+    Plan, Rule, RuleSpec, Waiver, MAX_WAIVER_TTL_SECS,
 };
 use ratchet_core::{action, artifact, freshness};
 use ratchet_io::harness::{self, HarnessId};
@@ -116,6 +117,16 @@ pub fn run(command: Command) -> Result<i32> {
         }
         Command::Demote { id, reason, to } => demote(&id, &reason, to.as_deref()),
         Command::Wrong { id } => wrong(&id),
+        Command::Approve { write, rule, ttl, uses, list, clear, json, command } => approve(ApproveOptions {
+            write: write.as_deref(),
+            rule: rule.as_deref(),
+            ttl: &ttl,
+            uses,
+            list,
+            clear,
+            json,
+            command: &command,
+        }),
         Command::Status { json, all, since } => status(json, all, since.as_deref()),
         Command::Log { rule, limit, json } => log_events(rule.as_deref(), limit, json),
         Command::Doctor { fix, json } => doctor(fix, json),
@@ -124,6 +135,12 @@ pub fn run(command: Command) -> Result<i32> {
         Command::Off => off(),
         Command::On => on(),
         Command::Uninstall { keep_rules } => uninstall(keep_rules),
+        Command::Update { check, version, force, json } => crate::update::run(crate::update::UpdateOptions {
+            check,
+            version: version.as_deref(),
+            force,
+            json,
+        }),
         Command::Lint { paths, json, strict, all, fix, rules, dry_run } => {
             lint_cmd(paths, json, strict, all, fix, rules, dry_run)
         }
@@ -171,7 +188,7 @@ fn load(root: &Path) -> Result<plan_io::Loaded> {
 }
 
 fn parse_level(s: &str) -> Result<Level> {
-    Level::parse(s).ok_or_else(|| anyhow!("unknown level `{s}` (shadow, warn, enforce)"))
+    Level::parse(s).ok_or_else(|| anyhow!("unknown level `{s}` (shadow, warn, ask, enforce)"))
 }
 
 fn unknown_rule(plan: &Plan, id: &str) -> anyhow::Error {
@@ -877,7 +894,8 @@ fn apply_starting_level(rules: &mut [Rule], requested: Level) {
 
 fn next_starting_level(level: Level) -> Level {
     match level {
-        Level::Enforce => Level::Warn,
+        Level::Enforce => Level::Ask,
+        Level::Ask => Level::Warn,
         Level::Warn => Level::Shadow,
         Level::Shadow => Level::Enforce,
     }
@@ -885,11 +903,15 @@ fn next_starting_level(level: Level) -> Level {
 
 fn format_level_counts(rules: &[Rule], fallback: Level) -> String {
     let enforce = rules.iter().filter(|r| r.level == Level::Enforce).count();
+    let ask = rules.iter().filter(|r| r.level == Level::Ask).count();
     let warn = rules.iter().filter(|r| r.level == Level::Warn).count();
     let shadow = rules.iter().filter(|r| r.level == Level::Shadow).count();
     let mut parts = Vec::new();
     if enforce > 0 {
         parts.push(format!("{enforce} enforce"));
+    }
+    if ask > 0 {
+        parts.push(format!("{ask} ask"));
     }
     if warn > 0 {
         parts.push(format!("{warn} warn"));
@@ -902,6 +924,8 @@ fn format_level_counts(rules: &[Rule], fallback: Level) -> String {
         1 => {
             if enforce > 0 {
                 "enforce".to_string()
+            } else if ask > 0 {
+                "ask".to_string()
             } else if warn > 0 {
                 "warn".to_string()
             } else {
@@ -915,8 +939,9 @@ fn format_level_counts(rules: &[Rule], fallback: Level) -> String {
 fn level_guidance_line(level: Level) -> &'static str {
     match level {
         Level::Enforce => "Enforcing by default. Downgrade any rule: `ratchet demote <id> --to warn|shadow --reason \"...\"` (or `ratchet wrong <id>` to mute locally).",
+        Level::Ask => "Installed at ask (prompts interactively on Claude Code & Cursor; falls back to deny + `ratchet approve` elsewhere).",
         Level::Warn => "Installed at warn. Enforce anytime with `ratchet promote <id> --to enforce`, or silence with `ratchet demote <id> --to shadow --reason \"...\"`.",
-        Level::Shadow => "Installed at shadow (observing silently). Run `ratchet status` to review hits and `ratchet promote <id> --to warn|enforce` when ready.",
+        Level::Shadow => "Installed at shadow (observing silently). Run `ratchet status` to review hits and `ratchet promote <id> --to warn|ask|enforce` when ready.",
     }
 }
 
@@ -1209,6 +1234,7 @@ fn render_screen(
     };
     let level_banner = match opts.level {
         Level::Enforce => "ENFORCE by default (blocks violations with fix hints; downgrade anytime with --level warn|shadow or `ratchet demote`)",
+        Level::Ask => "ASK (prompts for one-shot approval on Claude Code & Cursor; falls back to deny + `ratchet approve` elsewhere)",
         Level::Warn => "WARN (warns the agent with fix hints without blocking)",
         Level::Shadow => "SHADOW (observed in the background, never shown, never blocking)",
     };
@@ -2558,13 +2584,33 @@ fn try_cmd(write: Option<&str>, json: bool, command_parts: &[String]) -> Result<
         }
     };
 
+    let now = state::now_secs();
+    let tool_kind = if mode == "write" { "write" } else { "bash" };
+    let is_waived = |f: &Finding| -> bool {
+        let subject = f.path.as_deref().or(f.observed.as_deref()).unwrap_or(&input_str);
+        overrides.waivers.iter().any(|w| w.matches(&f.rule_id, subject, tool_kind, now))
+    };
+
     let enforce_count = findings.iter().filter(|f| effective_level(f) == Level::Enforce).count();
+    let ask_count = findings.iter().filter(|f| effective_level(f) == Level::Ask).count();
     let warn_count = findings.iter().filter(|f| effective_level(f) == Level::Warn).count();
     let shadow_count = findings.iter().filter(|f| effective_level(f) == Level::Shadow).count();
-    let decision = if enforce_count > 0 {
+    let unwaived_enforce = findings
+        .iter()
+        .filter(|f| effective_level(f) == Level::Enforce && !is_waived(f))
+        .count();
+    let unwaived_ask = findings
+        .iter()
+        .filter(|f| effective_level(f) == Level::Ask && !is_waived(f))
+        .count();
+    let decision = if unwaived_enforce > 0 {
         "deny"
+    } else if unwaived_ask > 0 {
+        "ask"
     } else if warn_count > 0 {
         "warn"
+    } else if enforce_count > 0 || ask_count > 0 {
+        "allow"
     } else if shadow_count > 0 {
         "shadow"
     } else {
@@ -2580,6 +2626,7 @@ fn try_cmd(write: Option<&str>, json: bool, command_parts: &[String]) -> Result<
                     "level": effective_level(f).as_str(),
                     "configured_level": f.level.as_str(),
                     "overridden": overrides.wrong.contains(&f.rule_id),
+                    "waived": is_waived(f),
                     "message": f.message,
                     "fix": f.fix,
                     "observed": f.observed,
@@ -2627,6 +2674,8 @@ fn try_cmd(write: Option<&str>, json: bool, command_parts: &[String]) -> Result<
                 let eff = effective_level(f);
                 let note = if overrides.wrong.contains(&f.rule_id) {
                     " (disputed locally -> shadow)"
+                } else if matches!(eff, Level::Enforce | Level::Ask) && is_waived(f) {
+                    " (approved once via ratchet approve)"
                 } else {
                     ""
                 };
@@ -2638,14 +2687,19 @@ fn try_cmd(write: Option<&str>, json: bool, command_parts: &[String]) -> Result<
             let verdict_detail = match (decision, mode) {
                 ("deny", "write") => "dry-run — would block file write; file not modified",
                 ("deny", _) => "dry-run — would block tool call; command not executed",
+                ("ask", "write") => "dry-run — would prompt for approval on file write; file not modified",
+                ("ask", _) => "dry-run — would prompt for approval on tool call; command not executed",
                 ("warn", "write") => "dry-run — would warn on file write; file not modified",
                 ("warn", _) => "dry-run — would warn on tool call; command not executed",
                 ("shadow", "write") => "dry-run — would log silently in shadow; file not modified",
                 ("shadow", _) => "dry-run — would log silently in shadow; command not executed",
+                ("allow", "write") => "dry-run — allowed once via ratchet approve; file not modified",
+                ("allow", _) => "dry-run — allowed once via ratchet approve; command not executed",
                 _ => "dry-run — not executed",
             };
+            let ask_part = if ask_count > 0 { format!(" · {ask_count} ask") } else { String::new() };
             outln!(
-                "{decision} ({verdict_detail}; {} matched: {} enforce · {} warn · {} shadow)",
+                "{decision} ({verdict_detail}; {} matched: {} enforce{ask_part} · {} warn · {} shadow)",
                 plural(findings.len(), "rule", "rules"),
                 enforce_count,
                 warn_count,
@@ -2657,7 +2711,7 @@ fn try_cmd(write: Option<&str>, json: bool, command_parts: &[String]) -> Result<
         }
     }
 
-    Ok(if enforce_count > 0 { 1 } else { 0 })
+    Ok(if unwaived_enforce > 0 { 1 } else { 0 })
 }
 
 // ---------------------------------------------------------------------------
@@ -3294,9 +3348,9 @@ fn off() -> Result<i32> {
             removed = true;
         }
     }
-    let mut overrides = state::load_overrides(&state_dir);
-    overrides.disabled = true;
-    state::save_overrides(&state_dir, &overrides)?;
+    state::update_overrides(&state_dir, |overrides| {
+        overrides.disabled = true;
+    })?;
     outln!(
         "Ratchet is off on this machine ({}). checks.yaml and CI are unaffected. `ratchet on` restores it.",
         if removed { "hooks block removed" } else { "no hooks block was installed" }
@@ -3307,10 +3361,10 @@ fn off() -> Result<i32> {
 fn on() -> Result<i32> {
     let root = find_root()?;
     let state_dir = paths::state_dir(&root);
-    let mut overrides = state::load_overrides(&state_dir);
-    overrides.disabled = false;
-    overrides.tripped_sessions = 0;
-    state::save_overrides(&state_dir, &overrides)?;
+    state::update_overrides(&state_dir, |overrides| {
+        overrides.disabled = false;
+        overrides.tripped_sessions = 0;
+    })?;
     let loaded = load(&root)?;
     sync_now(&root, &loaded.plan, &targets(&root, None)?, None, false)?;
     outln!("Ratchet is on. New hook patterns apply from the next session.");
@@ -3422,12 +3476,13 @@ fn promote(id: &str, to: Option<&str>) -> Result<i32> {
         None => rule.level.stricter(),
     };
     let state_dir = paths::state_dir(&root);
-    let mut overrides = state::load_overrides(&state_dir);
 
     // Withdrawing a local `ratchet wrong` dispute on a rule already at `target`
     // (including `enforce` rules where `rule.level.stricter() == rule.level`).
-    if target == rule.level && overrides.wrong.remove(id) {
-        state::save_overrides(&state_dir, &overrides)?;
+    if target == rule.level
+        && state::load_overrides(&state_dir).wrong.contains(id)
+        && state::update_overrides(&state_dir, |o| o.wrong.remove(id))?
+    {
         outln!("{id}: local `ratchet wrong` dispute withdrawn (back to {} on this machine).", rule.level.as_str());
         return Ok(0);
     }
@@ -3459,8 +3514,8 @@ fn promote(id: &str, to: Option<&str>) -> Result<i32> {
     let (plan, file) = write_level(&root, id, target, None)?;
 
     // Promoting is also how a local `ratchet wrong` is withdrawn.
-    if overrides.wrong.remove(id) {
-        state::save_overrides(&state_dir, &overrides)?;
+    if state::load_overrides(&state_dir).wrong.contains(id) {
+        let _ = state::update_overrides(&state_dir, |o| o.wrong.remove(id))?;
     }
     outln!("{id}: {} -> {} in {} (an ordinary diff to commit).", from.as_str(), target.as_str(), file);
     sync_now(&root, &plan, &targets(&root, None)?, None, false)?;
@@ -3476,7 +3531,7 @@ fn promote_suggested(to: Option<&str>) -> Result<i32> {
         None => None,
     };
     let state_dir = paths::state_dir(&root);
-    let mut overrides = state::load_overrides(&state_dir);
+    let overrides = state::load_overrides(&state_dir);
     let events = state::read_events(&state_dir).unwrap_or_default();
     let (hits, _, _) = aggregate_events(&events);
     let candidates = suggested_promotions(&loaded.plan, &hits, &overrides, requested);
@@ -3486,17 +3541,19 @@ fn promote_suggested(to: Option<&str>) -> Result<i32> {
     }
 
     let mut latest_plan = loaded.plan.clone();
-    let mut overrides_changed = false;
+    let mut promoted_ids = Vec::new();
     for (id, from, target, _) in &candidates {
         let (plan, file) = write_level(&root, id, *target, None)?;
         latest_plan = plan;
-        if overrides.wrong.remove(id) {
-            overrides_changed = true;
-        }
+        promoted_ids.push(id.clone());
         outln!("{id}: {} -> {} in {} (an ordinary diff to commit).", from.as_str(), target.as_str(), file);
     }
-    if overrides_changed {
-        state::save_overrides(&state_dir, &overrides)?;
+    if promoted_ids.iter().any(|id| overrides.wrong.contains(id)) {
+        state::update_overrides(&state_dir, |o| {
+            for id in &promoted_ids {
+                o.wrong.remove(id);
+            }
+        })?;
     }
     sync_now(&root, &latest_plan, &targets(&root, None)?, None, false)?;
     outln!("Promoted {}.", plural(candidates.len(), "suggested check", "suggested checks"));
@@ -3537,9 +3594,7 @@ fn wrong(id: &str) -> Result<i32> {
     let loaded = load(&root)?;
     let rule = loaded.plan.rule(id).ok_or_else(|| unknown_rule(&loaded.plan, id))?;
     let state_dir = paths::state_dir(&root);
-    let mut overrides = state::load_overrides(&state_dir);
-    let new = overrides.wrong.insert(id.to_string());
-    state::save_overrides(&state_dir, &overrides)?;
+    let new = state::update_overrides(&state_dir, |o| o.wrong.insert(id.to_string()))?;
     state::append_event(
         &state_dir,
         &Event {
@@ -3561,6 +3616,167 @@ fn wrong(id: &str) -> Result<i32> {
     Ok(0)
 }
 
+struct ApproveOptions<'a> {
+    write: Option<&'a str>,
+    rule: Option<&'a str>,
+    ttl: &'a str,
+    uses: u32,
+    list: bool,
+    clear: bool,
+    json: bool,
+    command: &'a [String],
+}
+
+fn format_remaining_secs(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
+    } else if secs >= 60 {
+        let m = secs / 60;
+        let s = secs % 60;
+        if s == 0 {
+            format!("{m}m")
+        } else {
+            format!("{m}m{s}s")
+        }
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn approve(opts: ApproveOptions<'_>) -> Result<i32> {
+    let root = find_root()?;
+    let state_dir = paths::state_dir(&root);
+    let now = state::now_secs();
+
+    if opts.clear {
+        let cleared = state::clear_waivers(&state_dir)?;
+        if opts.json {
+            outln!("{}", serde_json::to_string_pretty(&serde_json::json!({ "cleared": cleared }))?);
+        } else if cleared == 0 {
+            outln!("No active one-shot approvals to clear.");
+        } else {
+            outln!("Cleared {} active one-shot {}.", cleared, if cleared == 1 { "approval" } else { "approvals" });
+        }
+        return Ok(0);
+    }
+
+    if opts.list {
+        let active = state::active_waivers(&state_dir, now);
+        if opts.json {
+            let items: Vec<serde_json::Value> = active
+                .iter()
+                .map(|w| {
+                    serde_json::json!({
+                        "rule_id": w.rule_id,
+                        "subject": w.subject,
+                        "tool_kind": if w.tool_kind.is_empty() { None } else { Some(&w.tool_kind) },
+                        "remaining": w.remaining,
+                        "expires_at": w.expires_at,
+                        "expires_in_secs": w.expires_at.saturating_sub(now),
+                    })
+                })
+                .collect();
+            outln!("{}", serde_json::to_string_pretty(&serde_json::json!({ "waivers": items }))?);
+        } else if active.is_empty() {
+            outln!("No active one-shot approvals.");
+        } else {
+            outln!("Active one-shot approvals ({}):", active.len());
+            for w in &active {
+                let rule = w.rule_id.as_deref().unwrap_or("*");
+                let rem = format_remaining_secs(w.expires_at.saturating_sub(now));
+                outln!(
+                    "  rule={rule}  uses={}  expires_in={rem}  `{}`",
+                    w.remaining,
+                    w.subject
+                );
+            }
+        }
+        return Ok(0);
+    }
+
+    let ttl_secs = parse_duration_secs(opts.ttl)?;
+    if ttl_secs == 0 || ttl_secs > MAX_WAIVER_TTL_SECS {
+        bail!("--ttl must be between 1s and 24h (got `{}`)", opts.ttl);
+    }
+
+    if let Some(rule_id) = opts.rule {
+        if let Ok(loaded) = load(&root) {
+            if loaded.plan.rule(rule_id).is_none() {
+                return Err(unknown_rule(&loaded.plan, rule_id));
+            }
+        }
+    }
+
+    let (rule_id, subject, tool_kind) = if let Some(raw_path) = opts.write {
+        let p = Path::new(raw_path);
+        let rel = if p.is_absolute() {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| root.clone());
+            paths::repo_relative(&root, &cwd, raw_path)
+                .unwrap_or_else(|| raw_path.replace('\\', "/"))
+        } else {
+            raw_path.trim_start_matches("./").replace('\\', "/")
+        };
+        if rel.trim().is_empty() {
+            bail!("--write path must not be empty");
+        }
+        (opts.rule.map(str::to_owned), normalize_deny_subject(&rel), "write".to_owned())
+    } else if !opts.command.is_empty() {
+        let joined = join_try_command(opts.command);
+        let norm = normalize_deny_subject(&joined);
+        if norm.is_empty() {
+            bail!("command to approve must not be empty");
+        }
+        (opts.rule.map(str::to_owned), norm, "bash".to_owned())
+    } else {
+        let Some((last_rule, last_detail)) = state::last_blocked_pre_tool_use(&state_dir)? else {
+            bail!(
+                "no recently blocked command or file write found; pass one explicitly, e.g. `ratchet approve \"npm install lodash\"` or `ratchet approve --write .env`"
+            );
+        };
+        let resolved_rule = opts.rule.map(str::to_owned).or(last_rule);
+        (resolved_rule, normalize_deny_subject(&last_detail), String::new())
+    };
+
+    let waiver = Waiver {
+        rule_id: rule_id.clone(),
+        subject: subject.clone(),
+        tool_kind: tool_kind.clone(),
+        created_at: now,
+        expires_at: now.saturating_add(ttl_secs),
+        remaining: opts.uses,
+    };
+    state::add_waiver(&state_dir, waiver.clone())?;
+
+    if opts.json {
+        outln!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "approved": true,
+                "rule_id": waiver.rule_id,
+                "subject": waiver.subject,
+                "tool_kind": if waiver.tool_kind.is_empty() { None } else { Some(&waiver.tool_kind) },
+                "remaining": waiver.remaining,
+                "expires_at": waiver.expires_at,
+                "ttl_secs": ttl_secs,
+            }))?
+        );
+    } else {
+        let ttl_label = format_remaining_secs(ttl_secs);
+        let uses_label = if waiver.remaining == 1 {
+            "once".to_string()
+        } else {
+            format!("{} times", waiver.remaining)
+        };
+        outln!("Approved {uses_label} (expires in {ttl_label}):");
+        if let Some(id) = &waiver.rule_id {
+            outln!("  rule     {id}");
+        }
+        outln!("  subject  {}", waiver.subject);
+        outln!("Next: tell your agent to retry; Ratchet will allow this without disabling the rule.");
+    }
+    Ok(0)
+}
+
 // ---------------------------------------------------------------------------
 // status, doctor
 // ---------------------------------------------------------------------------
@@ -3574,6 +3790,8 @@ fn print_warnings(warnings: &[checks::Diagnostic]) {
 #[derive(Default, Clone)]
 struct Hits {
     blocked: usize,
+    asked: usize,
+    approved: usize,
     warned: usize,
     would_block: usize,
     disputed: usize,
@@ -3666,8 +3884,10 @@ fn format_utc_ts(secs: u64) -> String {
 fn event_kind_label(kind: EventKind) -> &'static str {
     match kind {
         EventKind::Violation => "violation",
+        EventKind::Ask => "ask",
         EventKind::Warn => "warn",
         EventKind::ShadowHit => "shadow",
+        EventKind::Approved => "approved",
         EventKind::Dispute => "dispute",
         EventKind::FailOpen => "fail-open",
         EventKind::Deferral => "deferral",
@@ -3687,6 +3907,8 @@ fn aggregate_events(events: &[Event]) -> (BTreeMap<String, Hits>, usize, usize) 
         let h = hits.entry(id.clone()).or_default();
         match e.kind {
             EventKind::Violation => h.blocked += 1,
+            EventKind::Ask => h.asked += 1,
+            EventKind::Approved => h.approved += 1,
             EventKind::Warn => h.warned += 1,
             EventKind::ShadowHit => h.would_block += 1,
             EventKind::Dispute => h.disputed += 1,
@@ -3748,7 +3970,7 @@ fn suggested_demotions(
         let high_dispute = h.disputed > 0
             && (overrides.wrong.contains(&rule.id)
                 || h.disputed >= 2
-                || h.disputed * 2 >= (h.blocked + h.warned + h.disputed));
+                || h.disputed * 2 >= (h.blocked + h.asked + h.warned + h.disputed));
         if high_dispute {
             out.push((rule.id.clone(), h.disputed));
         }
@@ -3790,9 +4012,13 @@ fn status(json: bool, show_all: bool, since: Option<&str>) -> Result<i32> {
 
     let (hits, fail_open, deferrals) = aggregate_events(&events);
     let prevented: usize = hits.values().map(|h| h.blocked).sum();
+    let asked: usize = hits.values().map(|h| h.asked).sum();
+    let approved_once: usize = hits.values().map(|h| h.approved).sum();
     let shadow_hits: usize = hits.values().map(|h| h.would_block).sum();
     let warns: usize = hits.values().map(|h| h.warned).sum();
     let disputes: usize = hits.values().map(|h| h.disputed).sum();
+    let now = state::now_secs();
+    let active_waivers: Vec<_> = overrides.waivers.iter().filter(|w| w.is_active(now)).collect();
     let promote_suggestions = suggested_promotions(plan, &hits, &overrides, None);
     let demote_suggestions = suggested_demotions(plan, &hits, &overrides);
     let count = |l: Level| plan.rules.iter().filter(|r| r.level == l).count();
@@ -3808,6 +4034,8 @@ fn status(json: bool, show_all: bool, since: Option<&str>) -> Result<i32> {
                     "level": rule.level.as_str(),
                     "kind": rule.kind.as_str(),
                     "blocked": h.blocked,
+                    "asked": h.asked,
+                    "approved": h.approved,
                     "warned": h.warned,
                     "would_block": h.would_block,
                     "disputed": h.disputed,
@@ -3844,6 +4072,8 @@ fn status(json: bool, show_all: bool, since: Option<&str>) -> Result<i32> {
             "since": since,
             "roi": {
                 "prevented": prevented,
+                "asked": asked,
+                "approved": approved_once,
                 "shadow_hits": shadow_hits,
                 "warns": warns,
                 "disputes": disputes,
@@ -3857,8 +4087,10 @@ fn status(json: bool, show_all: bool, since: Option<&str>) -> Result<i32> {
                 "total": plan.rules.len(),
                 "shadow": count(Level::Shadow),
                 "warn": count(Level::Warn),
+                "ask": count(Level::Ask),
                 "enforce": count(Level::Enforce),
             },
+            "active_waivers": active_waivers.len(),
             "hooks": hook_state_line(&root, plan, overrides.disabled),
             "rules": rules_json,
             "suggestions": {
@@ -3878,7 +4110,7 @@ fn status(json: bool, show_all: bool, since: Option<&str>) -> Result<i32> {
         plural(disputes, "dispute", "disputes"),
         plural(sessions, "session", "sessions"),
     );
-    if self_corrected > 0 || repeat_blocks > 0 {
+    if self_corrected > 0 || repeat_blocks > 0 || approved_once > 0 {
         let mut telemetry = Vec::new();
         if self_corrected > 0 {
             telemetry.push(format!("{self_corrected} self-corrected"));
@@ -3889,16 +4121,27 @@ fn status(json: bool, show_all: bool, since: Option<&str>) -> Result<i32> {
                 plural(repeat_blocks as usize, "repeat block", "repeat blocks")
             ));
         }
+        if approved_once > 0 {
+            telemetry.push(format!("{approved_once} approved once"));
+        }
         outln!("Recovery: {}", telemetry.join(" · "));
     }
+    let ask_count = count(Level::Ask);
+    let ask_part = if ask_count > 0 { format!(" · {ask_count} ask") } else { String::new() };
     outln!(
-        "{} · {} shadow · {} warn · {} enforce",
+        "{} · {} shadow · {} warn{ask_part} · {} enforce",
         plural(plan.rules.len(), "check", "checks"),
         count(Level::Shadow),
         count(Level::Warn),
         count(Level::Enforce),
     );
     outln!("{}", hook_state_line(&root, plan, overrides.disabled));
+    if !active_waivers.is_empty() {
+        outln!(
+            "Pending one-shot approvals: {} (run `ratchet approve --list` or `--clear`)",
+            active_waivers.len()
+        );
+    }
 
     let id_w = plan.rules.iter().map(|r| r.id.len()).max().unwrap_or(0);
     let mut quiet = 0usize;
@@ -3906,7 +4149,7 @@ fn status(json: bool, show_all: bool, since: Option<&str>) -> Result<i32> {
         let h = hits.get(&rule.id).cloned().unwrap_or_default();
         let overridden = overrides.wrong.contains(&rule.id);
         let unsupported = !rule.is_supported();
-        let total = h.blocked + h.warned + h.would_block + h.disputed;
+        let total = h.blocked + h.asked + h.approved + h.warned + h.would_block + h.disputed;
         if !show_all && total == 0 && !overridden && !unsupported && rule.level == Level::Shadow {
             quiet += 1;
             continue;
@@ -3914,6 +4157,12 @@ fn status(json: bool, show_all: bool, since: Option<&str>) -> Result<i32> {
         let mut parts = Vec::new();
         if h.blocked > 0 {
             parts.push(format!("{} blocked", h.blocked));
+        }
+        if h.asked > 0 {
+            parts.push(format!("{} asked", h.asked));
+        }
+        if h.approved > 0 {
+            parts.push(format!("{} approved", h.approved));
         }
         if h.warned > 0 {
             parts.push(format!("{} warned", h.warned));
@@ -4340,6 +4589,10 @@ fn doctor(fix: bool, json: bool) -> Result<i32> {
         let ids: Vec<&str> = overrides.wrong.iter().map(String::as_str).collect();
         note(format!("local overrides (ratchet wrong): {}", ids.join(", ")));
     }
+    let active_waivers = overrides.waivers.iter().filter(|w| w.is_active(state::now_secs())).count();
+    if active_waivers > 0 {
+        note(format!("active one-shot approvals (ratchet approve): {active_waivers}"));
+    }
     record(
         if overrides.tripped_sessions == 0 { "ok" } else { "error" },
         format!("circuit breaker: tripped in {} consecutive session(s)", overrides.tripped_sessions),
@@ -4468,7 +4721,7 @@ fn print_finding(f: &Finding, annotate: bool) {
     if annotate {
         let command = match f.level {
             Level::Enforce => "error",
-            Level::Warn => "warning",
+            Level::Ask | Level::Warn => "warning",
             Level::Shadow => "notice",
         };
         let mut props = Vec::new();
@@ -4587,7 +4840,7 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
         }
     }
     let enforce = findings.iter().filter(|f| f.level == Level::Enforce).count();
-    let warn = findings.iter().filter(|f| f.level == Level::Warn).count();
+    let warn = findings.iter().filter(|f| matches!(f.level, Level::Warn | Level::Ask)).count();
     let shadow = findings.iter().filter(|f| f.level == Level::Shadow).count();
 
     // In CI every committed enforce artifact rule is evaluated, or the job fails.
@@ -4749,7 +5002,7 @@ fn check_staged(root: &Path, json: bool, deadline: Instant) -> Result<i32> {
     let mut findings = artifact::evaluate_artifacts(&loaded.plan, &changes);
     ratchet_core::types::sort_findings(&mut findings);
     let enforce = findings.iter().filter(|f| f.level == Level::Enforce).count();
-    let warn = findings.iter().filter(|f| f.level == Level::Warn).count();
+    let warn = findings.iter().filter(|f| matches!(f.level, Level::Warn | Level::Ask)).count();
     let shadow = findings.iter().filter(|f| f.level == Level::Shadow).count();
     if json {
         let doc = serde_json::json!({
@@ -4791,7 +5044,7 @@ fn check_worktree(root: &Path, base: Option<&str>, json: bool, deadline: Instant
     let mut findings = artifact::evaluate_artifacts(&loaded.plan, &changes);
     ratchet_core::types::sort_findings(&mut findings);
     let enforce = findings.iter().filter(|f| f.level == Level::Enforce).count();
-    let warn = findings.iter().filter(|f| f.level == Level::Warn).count();
+    let warn = findings.iter().filter(|f| matches!(f.level, Level::Warn | Level::Ask)).count();
     let shadow = findings.iter().filter(|f| f.level == Level::Shadow).count();
     if json {
         let doc = serde_json::json!({

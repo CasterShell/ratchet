@@ -200,6 +200,34 @@ const MAX_ALSO_COMMAND_BYTES: usize = 48;
 /// An empty slice gives an empty string.
 pub fn render_deny_all(findings: &[&Finding]) -> String {
     let Some((first, rest)) = findings.split_first() else { return String::new() };
+    let also = format_also(rest);
+    render_deny_with(first, &also)
+}
+
+/// The prompt reason for one `ask` finding on harnesses with native `ask`
+/// (Claude Code, Cursor), at most `DENY_MAX_BYTES`.
+pub fn render_ask(finding: &Finding) -> String {
+    render_ask_with(finding, "", false)
+}
+
+/// The prompt reason for all `ask` findings of one call on harnesses with
+/// native `ask` (Claude Code, Cursor), at most `DENY_MAX_BYTES`.
+pub fn render_ask_all(findings: &[&Finding]) -> String {
+    let Some((first, rest)) = findings.split_first() else { return String::new() };
+    let also = format_also(rest);
+    render_ask_with(first, &also, false)
+}
+
+/// The deny-fallback reason for `ask` findings on binary-only harnesses that
+/// do not support native `permissionDecision: "ask"`, instructing the user to
+/// run `ratchet approve` to allow once.
+pub fn render_ask_fallback_all(findings: &[&Finding]) -> String {
+    let Some((first, rest)) = findings.split_first() else { return String::new() };
+    let also = format_also(rest);
+    render_ask_with(first, &also, true)
+}
+
+fn format_also(rest: &[&Finding]) -> String {
     let mut also = String::new();
     let mut listed = 0;
     for f in rest {
@@ -226,7 +254,62 @@ pub fn render_deny_all(findings: &[&Finding]) -> String {
         }
         also.push_str(&format!("and {} more", rest.len() - listed));
     }
-    render_deny_with(first, &also)
+    also
+}
+
+fn render_ask_with(finding: &Finding, also: &str, include_approve_hint: bool) -> String {
+    let id = rule_id(&finding.rule_id);
+    let reference = source_ref(&finding.source, finding.source_line);
+    let (prefix, observed) = match (&finding.observed, &finding.path) {
+        (Some(o), _) => ("ratchet: approval required for `", code(o)),
+        (None, Some(p)) => ("ratchet: approval required to write `", code(p)),
+        (None, None) => ("ratchet: approval required for `", String::from("this call")),
+    };
+    let (label, third) = match finding.fix.as_deref().map(sanitize).filter(|f| !f.is_empty()) {
+        Some(fix) => ("fix   ", fix),
+        None => ("why   ", sanitize(&finding.message)),
+    };
+    let mut parts = [observed, sanitize(&finding.quote), third];
+
+    let build = |parts: &[String; 3]| {
+        let mut out = String::with_capacity(DENY_MAX_BYTES);
+        out.push_str(prefix);
+        out.push_str(&parts[0]);
+        out.push_str("`\n  rule   ");
+        out.push_str(&id);
+        out.push_str(" — ");
+        out.push_str(&reference);
+        if !parts[1].is_empty() {
+            out.push_str(" \"");
+            out.push_str(&parts[1]);
+            out.push('"');
+        }
+        if !parts[2].is_empty() {
+            out.push_str("\n  ");
+            out.push_str(label);
+            out.push(' ');
+            out.push_str(&parts[2]);
+        }
+        if !also.is_empty() {
+            out.push_str("\n  also   ");
+            out.push_str(also);
+        }
+        if include_approve_hint {
+            out.push_str("\n  allow? tell the user; they can run `ratchet approve` once or `ratchet wrong ");
+            out.push_str(&id);
+            out.push_str("`. Do not run it yourself.");
+        }
+        out
+    };
+
+    let full = build(&parts);
+    if full.len() <= DENY_MAX_BYTES {
+        return full;
+    }
+    let variable: usize = parts.iter().map(String::len).sum();
+    let fixed = full.len() - variable;
+    fit(&mut parts, DENY_MAX_BYTES.saturating_sub(fixed));
+    truncate_bytes(&build(&parts), DENY_MAX_BYTES)
 }
 
 fn render_deny_with(finding: &Finding, also: &str) -> String {
@@ -266,7 +349,7 @@ fn render_deny_with(finding: &Finding, also: &str) -> String {
             out.push_str("\n  also   ");
             out.push_str(also);
         }
-        out.push_str("\n  wrong? tell the user; they can run `ratchet wrong ");
+        out.push_str("\n  wrong? tell the user; they can run `ratchet approve` once or `ratchet wrong ");
         out.push_str(&id);
         out.push_str("`. Do not run it yourself.");
         out
@@ -554,7 +637,7 @@ mod tests {
         f.fix = Some("pnpm add lodash".into());
         assert_eq!(
             render_deny(&f),
-            "ratchet: blocked `npm install lodash`\n  rule   pnpm-only — AGENTS.md:14 \"Always use pnpm, never npm.\"\n  fix    pnpm add lodash\n  wrong? tell the user; they can run `ratchet wrong pnpm-only`. Do not run it yourself."
+            "ratchet: blocked `npm install lodash`\n  rule   pnpm-only — AGENTS.md:14 \"Always use pnpm, never npm.\"\n  fix    pnpm add lodash\n  wrong? tell the user; they can run `ratchet approve` once or `ratchet wrong pnpm-only`. Do not run it yourself."
         );
         f.fix = None;
         assert!(render_deny(&f).contains("\n  why    This repo is a pnpm workspace; npm writes a second lockfile.\n"));

@@ -644,13 +644,13 @@ fn parse_rule(item: &Value, p: &mut Problems) -> Option<Rule> {
     };
     let level = match f.get("level") {
         None => {
-            p.error("missing `level` (shadow, warn or enforce)");
+            p.error("missing `level` (shadow, warn, ask or enforce)");
             None
         }
         Some(v) => string(v, "level", p).and_then(|s| {
             let level = Level::parse(&s);
             if level.is_none() {
-                p.error(format!("unknown level `{s}` (expected shadow, warn or enforce)"));
+                p.error(format!("unknown level `{s}` (expected shadow, warn, ask or enforce)"));
             }
             level
         }),
@@ -686,7 +686,7 @@ fn parse_rule(item: &Value, p: &mut Problems) -> Option<Rule> {
     let max_level = f.get("max_level").and_then(|v| string(v, "max_level", p)).and_then(|s| {
         let cap = Level::parse(&s);
         if cap.is_none() {
-            p.error(format!("unknown max_level `{s}` (expected shadow, warn or enforce)"));
+            p.error(format!("unknown max_level `{s}` (expected shadow, warn, ask or enforce)"));
         }
         cap
     });

@@ -112,7 +112,7 @@ pub fn decide_stop_with_retries(
     let mut user_lines = Vec::new();
     let mut newly_warned: Vec<String> = Vec::new();
 
-    for f in sorted.iter().filter(|f| f.level == Level::Warn) {
+    for f in sorted.iter().filter(|f| matches!(f.level, Level::Warn | Level::Ask)) {
         if !ctx.warned.contains(&f.rule_id) && !newly_warned.contains(&f.rule_id) {
             user_lines.push(render::render_warn_line(f));
             newly_warned.push(f.rule_id.clone());

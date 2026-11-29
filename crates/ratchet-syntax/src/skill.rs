@@ -607,7 +607,7 @@ fn level_of(file: &str, block: &Block, key: &str, errors: &mut Vec<Diagnostic>) 
         errors.push(e001(
             file,
             entry.value_pos,
-            format!("unknown {key} `{}` (valid: shadow, warn, enforce)", clip(&entry.value, 40)),
+            format!("unknown {key} `{}` (valid: shadow, warn, ask, enforce)", clip(&entry.value, 40)),
         ));
     }
     level

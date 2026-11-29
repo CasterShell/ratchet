@@ -132,7 +132,7 @@ pub fn hooks_entry(plan: &Plan, binary: &str, stamp: &str) -> Option<(Value, usi
         entry.insert("PostToolUse".into(), json!([group(HookEventName::PostToolUse, SHELL_TOOL.to_owned())]));
         count += 1;
     }
-    if plan.rules.iter().any(|r| r.is_supported() && r.level == Level::Warn) {
+    if plan.rules.iter().any(|r| r.is_supported() && matches!(r.level, Level::Warn | Level::Ask)) {
         entry.insert(
             "PostInvocation".into(),
             json!([{ "command": command_line_named(binary, "PostInvocation", stamp), "timeout": POST_INVOCATION_TIMEOUT_SECS }]),
@@ -438,9 +438,15 @@ mod tests {
         assert_eq!(events(&shadow), ["PreToolUse"]);
         assert_eq!(shadow["PreToolUse"].as_array().unwrap().len(), 1);
         assert_eq!(shadow["PreToolUse"][0]["matcher"], "run_command");
+        // An enforced write-only plan also hooks `run_command` to block agent self-approval (`ratchet approve`).
         let (write_only, _) = hooks_entry(&plan(&[WRITE]), "/r", "s").unwrap();
         assert_eq!(events(&write_only), ["PreToolUse"]);
-        assert!(write_only["PreToolUse"][0]["matcher"].as_str().unwrap().starts_with("write_file|"));
+        assert_eq!(write_only["PreToolUse"][0]["matcher"], "run_command");
+        assert!(write_only["PreToolUse"][1]["matcher"].as_str().unwrap().starts_with("write_file|"));
+        // A shadow write-only plan does not need the `run_command` guard.
+        let (write_shadow, _) = hooks_entry(&plan(&[&WRITE.replace("enforce", "shadow")]), "/r", "s").unwrap();
+        assert_eq!(events(&write_shadow), ["PreToolUse"]);
+        assert!(write_shadow["PreToolUse"][0]["matcher"].as_str().unwrap().starts_with("write_file|"));
         let (fresh, _) = hooks_entry(&plan(&[FRESH]), "/r", "s").unwrap();
         assert_eq!(events(&fresh), ["SessionStart", "PostToolUse", "Stop"]);
     }
