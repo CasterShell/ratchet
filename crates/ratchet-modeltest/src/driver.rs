@@ -1,9 +1,7 @@
 //! Starting an agent CLI headless and reading what it printed.
-//! OWNER MODELTEST.
 //!
-//! The Claude Code and Antigravity invocations and stream formats are
-//! COPIED from `bench/run.py` (`agent_cmd`) and `bench/judge.py` (the
-//! stream loop), which ran 108 real sessions. Do not "improve" the flags.
+//! Keep the Claude Code and Antigravity headless invocations and stream
+//! formats stable — they were validated against real headless sessions.
 //!
 //! Claude Code:
 //! ```text
@@ -1151,7 +1149,7 @@ mod tests {
         ModelSpec::parse(raw).unwrap()
     }
 
-    /// The command lines of `agent_cmd` in bench/run.py, argument by argument.
+    /// Verify exact headless CLI invocation flags for Claude Code and Antigravity.
     #[test]
     fn invocations_are_those_of_the_benchmark() {
         let c = agent_command(&spec("opus"), "do it", Path::new("/s"));

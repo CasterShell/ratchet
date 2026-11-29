@@ -10,7 +10,7 @@
   <a href="https://github.com/itsthecsguy/ratchet/actions/workflows/ci.yml"><img src="https://github.com/itsthecsguy/ratchet/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/itsthecsguy/ratchet/releases"><img src="https://img.shields.io/badge/version-v0.1.0-2f81f7.svg" alt="Version v0.1.0" /></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0" /></a>
-  <img src="https://img.shields.io/badge/binary-4.95%20MB%20Rust-10b981.svg" alt="4.95 MB Rust binary" />
+  <img src="https://img.shields.io/badge/binary-~5%20MB%20Rust-10b981.svg" alt="~5 MB Rust binary" />
 </p>
 
 # Ratchet
@@ -19,7 +19,7 @@
 
 - **Typecheck skills (`ratchet lint`)** — catches unchecked claims (`W102`), stale paths/scripts (`W103`), broken links (`W105`), and cross-file or lockfile contradictions (`E005`, `W106`) in ~36 ms on a 35k-file repo.
 - **Enforce deterministically (`~1.8 ms`)** — blocks forbidden commands, protected writes, diff patterns, and skipped test runs *before* they happen, returning a concrete `fix:` command to the agent.
-- **Zero lock-in, zero API keys** — single 4.95 MB Rust binary, offline by default, works with ordinary markdown files and 9 coding-agent harnesses + Git pre-commit + CI.
+- **Zero lock-in, zero API keys** — single ~5 MB Rust binary, offline by default, works with ordinary markdown files and 9 coding-agent harnesses + Git pre-commit + CI.
 
 ````markdown
 ## pnpm-only
@@ -43,10 +43,13 @@ bad:  npm install
 ### Install
 
 ```sh
-# Prebuilt release binary (Linux x86_64, macOS arm64/x86_64, SHA-256 verified):
+# Prebuilt release binary (Linux x86_64/arm64, macOS arm64/x86_64, SHA-256 verified):
 curl -fsSL https://raw.githubusercontent.com/itsthecsguy/ratchet/main/scripts/install.sh | sh
 
-# Or build from source (Rust 1.82+):
+# Or install from source via Git (Rust 1.82+):
+cargo install --git https://github.com/itsthecsguy/ratchet --locked ratchet-cli
+
+# Or from a local checkout:
 cargo install --path crates/ratchet-cli
 ```
 
@@ -73,7 +76,7 @@ Install 6 new rules (enforce) and sync hooks for claude?
   [Enter] enforce  [w] warn  [s] shadow  [n] abort >
 Wrote 6 rules to .ratchet/checks.yaml (enforce).
 Setup complete: 6 rules installed (enforce), 37 fixtures passed, hooks synced for claude.
-Enforcing by default. Downgrade any rule: `ratchet demote <id> --to warn|shadow` (or `ratchet wrong <id>` to mute locally).
+Enforcing by default. Downgrade any rule: `ratchet demote <id> --to warn|shadow --reason "..."` (or `ratchet wrong <id>` to mute locally).
 ```
 
 Pass `--level warn` or `--level shadow` for non-blocking rollout, `--inline` to embed ` ```rule ` blocks directly into markdown, and `--git-hook --ci` to wire pre-commit and GitHub Actions.
@@ -115,7 +118,7 @@ allow (no rules matched) [dry-run — command not executed]
 ## How Ratchet Works (FAQ)
 
 - **Block or warn?**
-  Ratchet **enforces by default** out of the box (hedged sentences like *"prefer pnpm"* stay capped at `warn`). Choose `[w] warn` or `[s] shadow` interactively during `ratchet setup` (or pass `--level warn|shadow`), lower any rule later with `ratchet demote <id> --to warn|shadow`, mute locally in one command with `ratchet wrong <id>`, or pause hooks with `RATCHET=0` / `ratchet off`.
+  Ratchet **enforces by default** out of the box (hedged sentences like *"prefer pnpm"* stay capped at `warn`). Choose `[w] warn` or `[s] shadow` interactively during `ratchet setup` (or pass `--level warn|shadow`), lower any rule later with `ratchet demote <id> --to warn|shadow --reason "..."`, mute locally in one command with `ratchet wrong <id>`, or pause hooks with `RATCHET=0` / `ratchet off`.
 - **What does the agent see on a block?**
   A structured reason (≤ 600 bytes) with the blocked command/path, rule ID, verbatim quote from your guidance file, and a concrete `fix:` command so it self-corrects immediately. If a model retries the same denied action in the same session, Ratchet escalates (`Blocked again (attempt #N)... Do not retry`) to break retry loops.
 - **Fixed parser or LLM?**
@@ -155,8 +158,8 @@ allow (no rules matched) [dry-run — command not executed]
 ```sh
 cargo clippy --workspace --all-targets -- -D warnings
 RUSTFLAGS="-D warnings" cargo test --workspace   # 529 unit & integration tests
-cargo build --release                            # target/release/ratchet (~4.95 MB)
-bash scripts/e2e.sh target/release/ratchet       # 546 end-to-end checks across all 9 harnesses
+cargo build --release                            # target/release/ratchet (~5 MB)
+bash scripts/e2e.sh target/release/ratchet       # 548 end-to-end checks across all 9 harnesses
 ```
 
 ## License

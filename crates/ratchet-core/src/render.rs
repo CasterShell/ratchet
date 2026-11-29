@@ -1,4 +1,4 @@
-//! Message templates and renderers (plan section 10). OWNER B. Pure.
+//! Message templates and renderers. Pure.
 //!
 //! Agent- and repo-controlled strings are data: control characters are
 //! replaced, backticks inside quoted commands are escaped, and every message

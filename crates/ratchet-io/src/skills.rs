@@ -1,5 +1,5 @@
 //! Finding and reading the guidance files that may hold rule blocks.
-//! OWNER FORMAT. Impure (reads the working tree or a git revision).
+//! Impure (reads the working tree or a git revision).
 //!
 //! Single source of truth (`classify_guidance`, `discover`, `discover_at`,
 //! `is_guidance_path`) covering all 9 supported coding-agent harnesses:

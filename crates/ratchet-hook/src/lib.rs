@@ -1,4 +1,4 @@
-//! ratchet-hook: hook entry points with the exit discipline. OWNER C.
+//! ratchet-hook: hook entry points with the exit discipline.
 //!
 //! The handlers speak Claude Code's contract. `--harness antigravity`
 //! (module `antigravity`) translates that harness's payload into the same

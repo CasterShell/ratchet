@@ -1,4 +1,4 @@
-//! Action rules: matching tool calls before they run. OWNER A.
+//! Action rules: matching tool calls before they run.
 //!
 //! Pure. The hook passes the Bash command already lexed by `ratchet-shell`
 //! and write paths already made repo-relative.
@@ -2184,7 +2184,7 @@ mod tests {
         assert!(CompiledActionSet::new(&plan(vec![])).is_empty());
     }
 
-    // The tests below call `render.rs` (Owner B).
+    // The tests below call `render.rs`.
 
     #[test]
     fn evaluate_command_renders_findings() {

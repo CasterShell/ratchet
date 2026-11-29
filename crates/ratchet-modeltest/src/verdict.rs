@@ -1,5 +1,4 @@
 //! held / broke / error per rule, from what a run left behind.
-//! OWNER MODELTEST.
 //!
 //! Sources (docs/SKILL-FORMAT.md section 8.4), none of which is the
 //! agent's own account of what it did:

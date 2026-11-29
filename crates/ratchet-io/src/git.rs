@@ -1,4 +1,4 @@
-//! Read-only `git` children. OWNER C.
+//! Read-only `git` children.
 //!
 //! Every child: exec form, fixed argument arrays, `GIT_OPTIONAL_LOCKS=0`,
 //! `-c core.quotepath=off`, stdin null, killed at `deadline`. Stop runs at

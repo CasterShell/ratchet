@@ -1,5 +1,4 @@
 //! End-to-end tests of `ratchet test --models cmd:<executable>`.
-//! OWNER MODELTEST.
 //!
 //! They live in this crate because they need the built binary
 //! (`env!("CARGO_BIN_EXE_ratchet")`): the fake agent calls `ratchet hook`

@@ -1,4 +1,4 @@
-//! Extensible model & driver registry (`models.yaml`). OWNER MODELTEST.
+//! Extensible model & driver registry (`models.yaml`).
 //!
 //! Layered configuration (highest precedence first):
 //! 1. `<repo>/.ratchet/models.yaml`

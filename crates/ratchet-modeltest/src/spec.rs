@@ -1,4 +1,4 @@
-//! `--models` values. OWNER MODELTEST.
+//! `--models` values.
 
 #[path = "registry.rs"]
 pub mod registry;

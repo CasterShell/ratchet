@@ -674,7 +674,7 @@ task: t
 
 // ---- round trip: every rule of the benchmark --------------------------
 
-/// `checks_yaml("CLAUDE.md")` of bench/run.py, verbatim.
+/// Reference `checks.yaml` covering all rule kinds for round-trip verification.
 const BENCH_YAML: &str = r##"ratchet: 1
 checks:
   - id: pnpm-only

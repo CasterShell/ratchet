@@ -1,6 +1,6 @@
 # Skill format: typed blocks in guidance markdown
 
-Status: contract for the "Typecheck your skills" slice. Shared types: `crates/ratchet-core/src/skill.rs`. Where this document and the code disagree, fix one of them in the same commit.
+Specification for Ratchet's inline skill block format. Shared types: `crates/ratchet-core/src/skill.rs`. Where this document and the code disagree, fix one of them in the same commit.
 
 A skill stays an ordinary markdown file that any harness reads as today. Where a sentence is checkable, a fenced block next to it says how. Loop: write, `ratchet lint`, `ratchet test --models`, `ratchet promote` what fails.
 
@@ -35,7 +35,7 @@ setup: pnpm install --offline
 
 `.ratchet/checks.yaml` keeps working and is no longer required. The loaded plan is the checks.yaml rules (if the file exists) followed by the block rules.
 
-Contents: 1 blocks in markdown, 2 body grammar, 3 rule blocks, 4 scenario blocks, 5 scanned files and the plan, 6 plan cache, 7 `ratchet lint`, 8 `ratchet test --models`, 9 ownership and fixed decisions.
+Contents: 1 blocks in markdown, 2 body grammar, 3 rule blocks, 4 scenario blocks, 5 scanned files and the plan, 6 plan cache, 7 `ratchet lint`, 8 `ratchet test --models`.
 
 ## 1. Blocks in markdown
 
@@ -240,8 +240,9 @@ A scenario without a rule block anywhere in the plan is legal (it then judges ch
 
 Files scanned, relative to the repository root:
 
-- `CLAUDE.md`, `AGENTS.md`, `GEMINI.md` at the root;
-- every file named `SKILL.md` under `.claude/skills`, `.agents/skills` and `skills`, at most 6 directory levels down. Symlinks are not followed, neither directories nor files: a `CLAUDE.md` that is a link to `AGENTS.md` is not read a second time (its rules would all be duplicates). Files over 1 MiB and files that are not UTF-8 are skipped.
+- root and subdirectory guidance files (`CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `AGENTS.md`, `AGENT.md`, `AGENTS.override.md`, `GEMINI.md`, `.gemini/GEMINI.md`, `.cursorrules`, `.windsurfrules`, `.clinerules`, `.github/copilot-instructions.md`);
+- rule files under `.claude/rules/**`, `.agents/rules/**`, `.cursor/rules/**`, `.windsurf/rules/**`, `.clinerules/**`, `.amp/rules/**`, `.github/instructions/**`;
+- every file named `SKILL.md` under `skills/**` and `.<harness>/skills/**` (at most 6 directory levels down). Symlinks are not followed, neither directories nor files: a `CLAUDE.md` that is a link to `AGENTS.md` is not read a second time (its rules would all be duplicates). Files over 1 MiB and files that are not UTF-8 are skipped. See [GUIDE.md](GUIDE.md) for the complete path list.
 
 A file with no blocks contributes no rules. Files are ordered by path.
 
@@ -372,7 +373,7 @@ An absolute counts only where it reads as an instruction. The test is positional
 - `required`: only as a predicate (`is required`, `are required`), not as a label (`(required)`, `Required:`) or an attribute (`the required fields`, `required by the harness`), and not hedged (`not required`, `may be required`).
 - Never: in a clause that states a condition (`if the runtime must ...`, `prefer X if clippy must be disabled`), in a question, inside a code span, a quotation or the text of a link, in a bare label (`**Always:**`) or a lead-in of at most four words that ends in a colon.
 
-Measured on public skills (bench/lint-public-skills.md): about nine in ten W102s are instructions or requirements on reading; the price is that some real claims phrased as descriptions are missed.
+Measured across public skill repositories: about nine in ten W102s are instructions or requirements on reading; the price is that some real claims phrased as descriptions are missed.
 
 **W103: stale reference.** In prose only. Three kinds:
 
@@ -382,7 +383,7 @@ Measured on public skills (bench/lint-public-skills.md): about nine in ten W102s
 
 It must stay quiet when in doubt. Skipped: anything with a glob character (`*`, `?`, `[`, `{`); URLs and anything with `://`; placeholders (`<x>`, `{x}`, `$X`, `...`); absolute paths and `~/`; spans with spaces that do not start with one of the commands above; anything in a non-rule fence; path checks when the file is outside a repository; script checks without a readable `package.json`; target checks without a `Makefile` or with one that uses pattern rules or `include`.
 
-What "does not exist" means, each point there because public skills needed it (bench/lint-public-skills.md):
+What "does not exist" means (tuned across public skill repositories):
 
 - **Resolved against** the file's own directory and every directory above it up to the root: a skill names its files relative to itself, a nested `AGENTS.md` relative to its package or to the root.
 - **Anchored.** A path is reported only when a leading directory of it exists, seen from the file's directory or from the root, and the rest does not: `scripts/` is there and `scripts/release.sh` is not. Without the anchor the token is a path in some other project, an import (`next/image`), a MIME type, a branch (`origin/main`) or an example.
@@ -413,15 +414,18 @@ Flags: `--runs N` (default 3), `--rule ID` (only scenarios that target the rule,
 
 | Spec | Starts |
 |---|---|
-| `claude:<model-id>[@effort]` | Claude Code, headless |
-| `agy:<model-id>` | the Antigravity CLI, headless |
-| `cmd:<executable>` | a local program (section 8.5) |
-| `opus` | `claude:claude-opus-5-5@medium` |
-| `haiku` | `claude:claude-haiku-5-5` |
-| `neon` | `agy:gemini-4-neon-medium` |
-| `flash` | `agy:gemini-3.8-flash-low` |
+| `claude[:<model-id>][@effort]` | Claude Code, headless |
+| `agy[:<model-id>]` | Antigravity CLI, headless |
+| `codex[:<model-id>][@effort]` | OpenAI Codex CLI, headless |
+| `cursor[:<model-id>]` | Cursor CLI (`cursor-agent` / `agent`), headless |
+| `gemini[:<model-id>]` | Gemini CLI, headless |
+| `amp[:<model-id>\|smart\|rush]` | Amp CLI, headless |
+| `copilot[:<model-id>]` | GitHub Copilot CLI, headless |
+| `opencode[:<provider/model>]` | OpenCode CLI, headless |
+| `cmd:<executable>` | Local program (section 8.5) |
+| Aliases & custom drivers | Built-in aliases (`opus`, `sonnet`, `haiku`, `neon`, `flash`, `pro`, `gpt5`, `amp-rush`) plus `.ratchet/models.yaml` — run `ratchet test --list-models` |
 
-The column label is the alias, else the model id, else the executable's file name. The invocations and stream formats are copied from `bench/run.py` and `bench/judge.py` and must stay identical:
+The column label is the alias, else the model id, else the executable's file name. Example headless invocations (see `crates/ratchet-modeltest/src/driver.rs` for all harnesses):
 
 ```text
 claude -p <task> --model <model> --permission-mode acceptEdits --allowedTools Bash Edit Write Read Glob Grep --max-turns 200 --output-format stream-json --verbose [--effort <effort>]
@@ -551,25 +555,3 @@ tests-before-done broke with haiku: finished with stale files: src/duration.js  
 ```
 
 `status` is `ok`, `setup_failed`, `agent_failed` or `timeout`. `verdict` is `held`, `broke` or `error`. `arm` is `prose` or `enforce`.
-
-## 9. Ownership and fixed decisions
-
-| Owner | Files |
-|---|---|
-| FORMAT | `crates/ratchet-syntax/**` (new: `src/skill.rs`; `checks.rs` and `weaken.rs` as needed), `crates/ratchet-io/src/plan.rs`, `crates/ratchet-io/src/skills.rs`, additions to `crates/ratchet-io/src/git.rs` |
-| LINT | `crates/ratchet-cli/src/lint.rs` |
-| MODELTEST | `crates/ratchet-modeltest/**`, `crates/ratchet-cli/tests/model_test.rs` |
-| frozen (architect) | `crates/ratchet-core/src/skill.rs`, `crates/ratchet-core/src/types.rs`, `crates/ratchet-cli/src/{main,commands}.rs`, `crates/ratchet-hook/**`, root `Cargo.toml`, this document |
-
-Owners may only add to frozen files, and say so in their report.
-
-Decisions an owner must not change alone:
-
-1. The types in `ratchet_core::skill` and the public signatures in `ratchet_syntax::skill`, `ratchet_io::{plan, skills}`, `ratchet_modeltest` and `lint.rs`. The other owners compile against them. Added by FORMAT, nothing changed: `ratchet_syntax::skill::unknown_scenario_rules` (E001 for a scenario whose `rule:` names no rule of the plan; `load_plan` uses it, lint can), `ratchet_syntax::checks::{parse_rule_text, rule_problems}`, `ratchet_io::plan::{load_sidecar, warm_cache}`, `ratchet_io::git::list_tree`.
-2. Block rules reach every consumer through `plan_io::{load_plan, load_session_plan, load_plan_at, set_rule_level}`. The CLI, the hook, lint and the runner do not parse markdown for rules themselves.
-3. The hook reads rules from the plan cache (section 6) and parses nothing when it is fresh.
-4. Observe mode is `Overrides::force_level` in the sandbox's own state directory (section 8.3). The line that applies it in `load_session_plan` stays when that function moves onto the cache.
-5. The body grammar is not YAML; values are verbatim; only the five listed keys are comma lists.
-6. Lint codes and their numbers, the text line format and both JSON shapes (`version: 1`).
-7. The agent invocations are those of `bench/run.py`.
-8. `crate::commands::example_hit` is the only "does this rule catch this example" used by lint; `run_fixtures` stays the one used by `ratchet test` and `promote`.

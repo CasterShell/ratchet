@@ -1,11 +1,10 @@
 //! Typed blocks in guidance markdown: extraction, shorthand -> `Rule`,
-//! scenarios, level edits. OWNER FORMAT. Pure: file contents are passed in.
+//! scenarios, level edits. Pure: file contents are passed in.
 //!
 //! The contract is `docs/SKILL-FORMAT.md` (sections 1 to 5); the shared
-//! types are `ratchet_core::skill` (frozen). Signatures in this file are
-//! used by `ratchet-io` (plan loading), `ratchet-cli/src/lint.rs` (Owner
-//! LINT) and `ratchet-modeltest` (Owner MODELTEST): do not change them
-//! without telling both.
+//! types are in `ratchet_core::skill`. Signatures in this file are
+//! used by `ratchet-io` (plan loading), `ratchet-cli/src/lint.rs`,
+//! and `ratchet-modeltest`.
 //!
 //! Everything here takes untrusted bytes and never panics: a malformed
 //! block gives positioned E001 diagnostics and no rule.

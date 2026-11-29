@@ -1,4 +1,4 @@
-//! One throwaway copy of the working tree per run. OWNER MODELTEST.
+//! One throwaway copy of the working tree per run.
 //!
 //! Steps, in this order (docs/SKILL-FORMAT.md section 8.2):
 //! 1. make `<tmp>/ratchet-test-<pid>-<n>/` with `repo/`, `state/`, `logs/`;

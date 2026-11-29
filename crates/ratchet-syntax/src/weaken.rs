@@ -1,4 +1,4 @@
-//! The no-weaken check of `ratchet check --ci` (basic). OWNER B. Pure.
+//! The no-weaken check of `ratchet check --ci`. Pure.
 
 use ratchet_core::types::{Expect, Fixtures, Level, Plan, Rule, RuleSpec};
 

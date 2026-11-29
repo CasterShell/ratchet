@@ -1,5 +1,5 @@
 //! `checks.yaml`: strict parsing and validation into the core `Plan`, the
-//! deterministic writer, and level edits. OWNER B.
+//! deterministic writer, and level edits.
 
 use std::collections::{BTreeMap, BTreeSet};
 

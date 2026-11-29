@@ -1,5 +1,5 @@
 //! Artifact rules: line patterns and diff predicates over changed lines.
-//! OWNER B. Pure: the change set is provided by `ratchet-io`.
+//! Pure: the change set is provided by `ratchet-io`.
 
 use std::collections::BTreeMap;
 

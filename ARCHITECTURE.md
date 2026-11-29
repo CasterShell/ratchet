@@ -21,24 +21,10 @@ The loop and where it lives:
 | `ratchet-syntax` | Pure parsers: strict `checks.yaml` to `Plan`, YAML writer, level edits, no-weaken diff, guidance sentence splitting; the skill scanner, block grammar, shorthand to `Rule`, scenarios and in-block level edits (`skill.rs`) | core |
 | `ratchet-io` | Impure: `git` children, state directory, JSONL logs, settings.local.json, guidance file discovery (`skills.rs`), the merged plan and its cache (`plan.rs`), watchdog | core, syntax |
 | `ratchet-hook` | Hook event handlers with the exit discipline | core, shell, syntax, io |
-| `ratchet-modeltest` | `ratchet test --models`: model specs, agent drivers (Claude Code, Antigravity, `cmd:`), sandboxes, verdicts, report | core, syntax, io |
+| `ratchet-modeltest` | `ratchet test --models`: model specs, agent drivers (Claude Code, Antigravity, Codex, Cursor, Gemini, Amp, Copilot, OpenCode, `cmd:`, custom `.ratchet/models.yaml`), sandboxes, verdicts, report | core, syntax, io |
 | `ratchet-cli` | The `ratchet` binary (clap); `hook` is dispatched before clap; `lint.rs` is `ratchet lint` | all |
 
-Every crate has `#![forbid(unsafe_code)]`. Output is deterministic (BTreeMap/BTreeSet, sorted lists).
-
-## File ownership (first slice; the skill-format slice's owners are in docs/SKILL-FORMAT.md section 9)
-
-| Owner | Files |
-|---|---|
-| A | `crates/ratchet-shell/**`, `crates/ratchet-core/src/action.rs` |
-| B | `crates/ratchet-syntax/**`, `crates/ratchet-core/src/{artifact,freshness,render}.rs` |
-| C | `crates/ratchet-io/**`, `crates/ratchet-hook/**` |
-| D | `crates/ratchet-cli/**`, `README.md`, `examples/**` (except the two seeded files), root `tests/` |
-| frozen | `crates/ratchet-core/src/{types,stop,lib}.rs`, root `Cargo.toml`, `examples/ts-service/.ratchet/checks.yaml`, `examples/ts-service/.claude/skills/ts-service/SKILL.md` |
-
-Frozen files: owners may only ADD if truly necessary and must say so in their report.
-All workspace dependencies are already declared in the root `Cargo.toml`; each crate's own `Cargo.toml` belongs to its owner.
-Stub files start with `#![allow(unused_variables)]`; remove it when implementing.
+Every crate has `#![forbid(unsafe_code)]`. Output is deterministic (BTreeMap/BTreeSet, sorted lists). Workspace dependencies are declared in the root `Cargo.toml`.
 
 ## Shared types (`ratchet-core/src/types.rs`, re-exported at the crate root)
 
@@ -52,7 +38,7 @@ Stub files start with `#![allow(unused_variables)]`; remove it when implementing
 
 ## Public signatures by file
 
-`ratchet-core/src/stop.rs` (implemented, frozen)
+`ratchet-core/src/stop.rs`
 ```rust
 pub struct StopContext<'a> { stop_hook_active, digest, blocked_keys, warned, last_assistant_message }
 pub fn ends_with_question(last_assistant_message: Option<&str>) -> bool;
@@ -60,7 +46,7 @@ pub fn block_keys(enforce_findings: &[Finding], rule_digests: &BTreeMap<String, 
 pub fn decide_stop(findings: &[Finding], ctx: &StopContext<'_>) -> StopDecision;
 ```
 
-`ratchet-core/src/action.rs` (A)
+`ratchet-core/src/action.rs`
 ```rust
 pub fn rule_matches_commands(rule: &Rule, commands: &[SimpleCommand]) -> bool;
 pub fn rule_matches_write(rule: &Rule, path: &str) -> bool;
@@ -70,14 +56,14 @@ pub fn decide_action(findings: &[Finding], already_warned: &BTreeSet<String>) ->
 pub fn pre_tool_use_handlers(plan: &Plan) -> Vec<HandlerSpec>;
 ```
 
-`ratchet-shell/src/lib.rs` (A)
+`ratchet-shell/src/lib.rs`
 ```rust
 pub fn parse(command_line: &str) -> Vec<SimpleCommand>;
 pub fn split_words(s: &str) -> Vec<String>;
 pub fn basename(program: &str) -> &str;
 ```
 
-`ratchet-core/src/artifact.rs` (B)
+`ratchet-core/src/artifact.rs`
 ```rust
 pub fn scope_matches(scope: &Scope, path: &str) -> bool;
 pub fn any_glob_matches(globs: &[String], path: &str) -> bool;
@@ -86,7 +72,7 @@ pub fn diff_rule_fails(rule: &Rule, fixture: &DiffFixture) -> bool;
 pub fn evaluate_artifacts(plan: &Plan, changes: &ChangeSet) -> Vec<Finding>;
 ```
 
-`ratchet-core/src/freshness.rs` (B)
+`ratchet-core/src/freshness.rs`
 ```rust
 pub struct TestRun { family, command, scoped, masked, piped, may_not_run, capture }
 pub fn classify_test_run(commands: &[SimpleCommand], families: &[String]) -> Option<TestRun>;
@@ -98,7 +84,7 @@ pub fn trace_fails(rule: &Rule, fixture: &TraceFixture, lex: &dyn Fn(&str) -> Ve
 pub fn evidence_handlers(plan: &Plan) -> Vec<HandlerSpec>;
 ```
 
-`ratchet-core/src/testoutput.rs` (B)
+`ratchet-core/src/testoutput.rs`
 ```rust
 pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 pub enum OutputVerdict { Pass, Fail, Unknown }
@@ -109,7 +95,7 @@ pub fn recognise(streams: &[&str], capture: Capture) -> OutputVerdict;
 ```
 The exit status decides a test run wherever it was seen. For a masked run that did start (`pnpm test 2>&1 | tail -15`, `|| true`, `;`, `&`; not `SimpleCommand::conditional`) on a command line that exited 0, `evidence_with_output` asks `recognise`: `Pass` (an explicit summary with at least one test and no failure marker in the last 64 KiB of each stream, ANSI removed) sets `inferred_from_output` and `TestEvidence::proves` accepts it; `Fail` (any failure marker) records `success: false`; `Unknown` leaves the record masked. `Capture::Filtered` (a later pipeline stage other than a plain `tail`, `cat` or `tee`) only believes summaries that name their own failures: node:test `pass N` with `fail 0`, pytest's count line, and the jest / vitest suite and test lines together.
 
-`ratchet-core/src/render.rs` (B)
+`ratchet-core/src/render.rs`
 ```rust
 pub fn render_template(template: &str, vars: &BTreeMap<&str, String>) -> String;
 pub fn sanitize(s: &str) -> String;
@@ -124,7 +110,7 @@ pub fn render_deferral_line(what: &str, reason: &str) -> String;
 pub fn render_label(not_evaluated: usize) -> String;
 ```
 
-`ratchet-syntax` (B)
+`ratchet-syntax`
 ```rust
 // checks.rs
 pub struct Diagnostic { severity: Severity, rule_id: Option<String>, message: String }
@@ -143,7 +129,7 @@ pub struct Weakening { rule_id, what, declared }
 pub fn weakenings(base: &Plan, head: Option<&Plan>) -> Vec<Weakening>;
 ```
 
-`ratchet-io` (C)
+`ratchet-io`
 ```rust
 // paths.rs
 pub const CHECKS_FILE: &str = ".ratchet/checks.yaml";
@@ -201,7 +187,7 @@ pub fn plan_from_bytes(bytes: &[u8], read_source: &dyn Fn(&str) -> Option<String
 pub fn arm(deadline: Duration, on_expire: Box<dyn FnOnce() + Send + 'static>);
 ```
 
-`ratchet-hook/src/lib.rs` (C)
+`ratchet-hook/src/lib.rs`
 ```rust
 pub const MAX_STDIN_BYTES: usize;
 pub fn deadline_for(event: HookEventName) -> Duration;      // implemented: 200/100/500/1000 ms
@@ -215,7 +201,7 @@ pub fn post_tool_use_failure(ctx: &Ctx<'_>, input: &PostToolUseFailureInput) -> 
 pub fn stop(ctx: &Ctx<'_>, input: &StopInput) -> anyhow::Result<HookOutput>;
 ```
 
-`ratchet-cli` (D): `main.rs` holds the clap `Command` enum (init, sync, promote, demote, wrong, status, doctor, off, on, uninstall, lint, test, check, hook); `commands.rs::run(Command) -> Result<i32>`. `check --ci` exits 0 clean, 1 findings, 3 could not evaluate. The template catalogue, built-in packs and toolchain detection live in this crate.
+`ratchet-cli`: `main.rs` holds the clap `Command` enum (`setup`, `init`, `sync`, `audit`, `add`, `propose`, `try`, `promote`, `demote`, `wrong`, `status`, `log`, `doctor`, `git-hook`, `ci`, `off`, `on`, `uninstall`, `lint`, `test`, `check`, `hook`); `commands.rs::run(Command) -> Result<i32>`. `check --ci` exits 0 clean, 1 findings, 3 could not evaluate. The template catalogue, built-in packs and toolchain detection live in this crate.
 
 ## Data flow
 
@@ -364,14 +350,14 @@ Measured on a copy of `examples/orders-service` (five block rules, no checks.yam
 
 Contract: `docs/SKILL-FORMAT.md`. Rules may live in ```` ```rule ```` blocks of the guidance files as well as in `.ratchet/checks.yaml`; ```` ```scenario ```` blocks feed `ratchet test --models`; `ratchet lint` is the static checker.
 
-| Crate / file | Responsibility | Owner |
-|---|---|---|
-| `ratchet-core/src/skill.rs` | Shared types: `SkillFile` (headings, sections, prose lines, blocks with positions), `Block`, `Entry`, `BlockRule`, `Scenario`, `RuleOrigin`, `Diagnostic`, `Code` | frozen |
-| `ratchet-syntax/src/skill.rs` | Block extraction, shorthand to `Rule`, scenarios, level edit inside a block | FORMAT |
-| `ratchet-io/src/{plan,skills}.rs` | File discovery, the merged plan (`load_plan`, `load_session_plan`, `load_plan_at`, `set_rule_level`), the plan cache | FORMAT |
-| `ratchet-cli/src/lint.rs` | `ratchet lint`: E001 to E005, W101 to W104, text and JSON output | LINT |
-| `ratchet-modeltest` (new crate; depends on core, syntax, io) | `ratchet test --models`: sandboxes, agent drivers, verdicts, report | MODELTEST |
-| `ratchet-cli/tests/model_test.rs` | Runner tests with the `cmd:` driver | MODELTEST |
+| Crate / file | Responsibility |
+|---|---|
+| `ratchet-core/src/skill.rs` | Shared types: `SkillFile` (headings, sections, prose lines, blocks with positions), `Block`, `Entry`, `BlockRule`, `Scenario`, `RuleOrigin`, `Diagnostic`, `Code` |
+| `ratchet-syntax/src/skill.rs` | Block extraction, shorthand to `Rule`, scenarios, level edit inside a block |
+| `ratchet-io/src/{plan,skills}.rs` | File discovery, the merged plan (`load_plan`, `load_session_plan`, `load_plan_at`, `set_rule_level`), the plan cache |
+| `ratchet-cli/src/lint.rs` | `ratchet lint`: E001 to E005, W101 to W107, `--fix [--rules]`, text and JSON output |
+| `ratchet-modeltest` | `ratchet test --models`: sandboxes, agent drivers, `.ratchet/models.yaml` registry, verdicts, report |
+| `ratchet-cli/tests/model_test.rs` | Runner tests with the `cmd:` driver |
 
 Mechanisms worth knowing:
 
@@ -384,6 +370,6 @@ Mechanisms worth knowing:
 
 Example: `examples/orders-service` (inline ```` ```rule ```` and ```` ```scenario ```` blocks). `examples/ts-service` is the `.ratchet/checks.yaml` form.
 
-## Out of scope in this slice (TODO)
+## Not yet implemented (TODO)
 
-AST rules, command-backed linter checks, async shadow observers beyond the `async` flag, transcript backtest, importers, `/ratchet-draft`, the plugin, `stats`, `baseline`, pre-push, Windows.
+AST rules, command-backed linter checks, async shadow observers beyond the `async` flag, external linter config importers, `ratchet baseline`, pre-push hooks, native Windows support.

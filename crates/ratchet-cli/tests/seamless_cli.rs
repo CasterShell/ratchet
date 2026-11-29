@@ -283,6 +283,9 @@ fn git_hook_ci_init_doctor_fix_and_lint_fix() {
     // 2. `ci init --print`, `ci init`, and `init --git-hook --ci`.
     let printed = repo.ok(&["ci", "init", "--print"]);
     assert!(printed.contains("actions/checkout@v4") && printed.contains("fetch-depth: 0"), "{printed}");
+    assert!(printed.contains("permissions:") && printed.contains("contents: read"), "{printed}");
+    assert!(printed.contains("scripts/install.sh") && printed.contains("GITHUB_PATH"), "{printed}");
+    assert!(!printed.contains("cargo install --locked ratchet-cli"), "{printed}");
     assert!(printed.contains("ratchet lint") && printed.contains("ratchet test") && printed.contains("ratchet check --ci"), "{printed}");
     assert!(!repo.dir.join(".github/workflows/ratchet.yml").exists());
 

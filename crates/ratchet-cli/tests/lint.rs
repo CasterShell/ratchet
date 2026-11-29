@@ -1,5 +1,5 @@
 //! `ratchet lint` as a user runs it: the built binary on real directories,
-//! inside and outside a git repository. OWNER LINT.
+//! inside and outside a git repository.
 //!
 //! The checks themselves are table-tested in `src/lint.rs` against an
 //! in-memory repository; these tests cover what only the binary has: file

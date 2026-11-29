@@ -26,9 +26,10 @@ ARCH="$(uname -m)"
 case "$OS" in
     Linux)
         case "$ARCH" in
-            x86_64|amd64) TARGET="x86_64-unknown-linux-gnu" ;;
+            x86_64|amd64)  TARGET="x86_64-unknown-linux-gnu" ;;
+            aarch64|arm64) TARGET="aarch64-unknown-linux-gnu" ;;
             *)
-                echo "ratchet install: unsupported Linux architecture: $ARCH (build with: cargo install --path crates/ratchet-cli)" >&2
+                echo "ratchet install: unsupported Linux architecture: $ARCH (build with: cargo install --git https://github.com/${REPO} --locked ratchet-cli)" >&2
                 exit 1
                 ;;
         esac
@@ -38,13 +39,13 @@ case "$OS" in
             arm64|aarch64) TARGET="aarch64-apple-darwin" ;;
             x86_64|amd64)  TARGET="x86_64-apple-darwin" ;;
             *)
-                echo "ratchet install: unsupported macOS architecture: $ARCH" >&2
+                echo "ratchet install: unsupported macOS architecture: $ARCH (build with: cargo install --git https://github.com/${REPO} --locked ratchet-cli)" >&2
                 exit 1
                 ;;
         esac
         ;;
     *)
-        echo "ratchet install: unsupported OS: $OS (build with: cargo install --path crates/ratchet-cli)" >&2
+        echo "ratchet install: unsupported OS: $OS (build with: cargo install --git https://github.com/${REPO} --locked ratchet-cli)" >&2
         exit 1
         ;;
 esac
@@ -52,20 +53,27 @@ esac
 if [ -n "${RATCHET_VERSION:-}" ]; then
     VERSION="$RATCHET_VERSION"
 else
-    VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
-        | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-        | head -n 1)"
-    if [ -z "$VERSION" ]; then
-        echo "ratchet install: could not resolve latest release tag (set RATCHET_VERSION=v0.1.0)" >&2
-        exit 1
-    fi
+    LATEST_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest")"
+    LATEST_URL="${LATEST_URL%%\?*}"
+    LATEST_URL="${LATEST_URL%/}"
+    VERSION="${LATEST_URL##*/}"
+    case "$VERSION" in
+        v*) ;;
+        *)
+            echo "ratchet install: could not resolve latest release tag (set RATCHET_VERSION=v0.1.0)" >&2
+            exit 1
+            ;;
+    esac
 fi
 
 ARCHIVE="ratchet-${VERSION}-${TARGET}.tar.gz"
 BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
+cleanup() { rm -rf "$TMP_DIR"; }
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 echo "Downloading ratchet ${VERSION} (${TARGET})..."
 curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"

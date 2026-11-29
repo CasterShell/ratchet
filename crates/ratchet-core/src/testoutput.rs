@@ -1,6 +1,6 @@
 //! Reads the captured output of a test command whose exit status was not
 //! seen (`pnpm test 2>&1 | tail -15`, `pnpm test || true`) and says whether
-//! it shows a passing run. OWNER B. Pure: text in, verdict out.
+//! it shows a passing run. Pure: text in, verdict out.
 //!
 //! Conservative by construction:
 //! - `Pass` needs an explicit positive summary with at least one test and

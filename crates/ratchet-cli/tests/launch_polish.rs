@@ -374,7 +374,7 @@ fn setup_and_init_enforce_by_default_and_support_level_downgrades() {
 
     let out = r1.ok(&["setup", "--yes"]);
     assert!(out.contains("Enforcing by default."), "{out}");
-    assert!(out.contains("ratchet demote <id> --to warn|shadow"), "{out}");
+    assert!(out.contains("ratchet demote <id> --to warn|shadow --reason \"...\""), "{out}");
     assert!(out.contains("ratchet wrong <id>"), "{out}");
     let checks = r1.read(".ratchet/checks.yaml");
     assert!(checks.contains("level: enforce"), "{checks}");

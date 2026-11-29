@@ -1,8 +1,6 @@
-//! Shared types of the skill format ("Typecheck your skills"). FROZEN:
-//! written by the architect, used by Owner FORMAT (`ratchet-syntax/src/skill.rs`,
-//! `ratchet-io`), Owner LINT (`ratchet-cli/src/lint.rs`) and Owner MODELTEST
-//! (`ratchet-modeltest`). Owners may only ADD here and must say so in their
-//! report. The contract these types carry is `docs/SKILL-FORMAT.md`.
+//! Shared types of the skill format ("Typecheck your skills"), used by
+//! `ratchet-syntax`, `ratchet-io`, `ratchet-cli` (`lint`), and
+//! `ratchet-modeltest`. The contract these types carry is `docs/SKILL-FORMAT.md`.
 //!
 //! Plain data and total helpers only: no IO, no clocks, no environment.
 //! Not re-exported at the crate root (`skill::Diagnostic` would clash with

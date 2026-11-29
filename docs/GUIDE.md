@@ -23,7 +23,7 @@ Common keys: `level` (`enforce`, `warn`, `shadow`), `say`, `fix`, `ok`, `bad`, `
 
 `CLAUDE.md`, `CLAUDE.local.md`, `.claude/CLAUDE.md`, `AGENTS.md`, `AGENT.md`, `AGENTS.override.md`, `GEMINI.md`, `.gemini/GEMINI.md` (repo root and subdirectories), `.claude/rules/**/*.md`, `.agents/rules/**/*.md`, `.cursor/rules/**/*.{md,mdc}`, `.cursorrules`, `.windsurf/rules/**/*.md`, `.windsurfrules`, `.clinerules`, `.clinerules/**/*.md`, `.amp/rules/**/*.md`, `.github/copilot-instructions.md`, `.github/instructions/**/*.instructions.md`, and every `SKILL.md` under `skills/**` and `.<harness>/skills/**`.
 
-`.ratchet/checks.yaml` is optional and loaded alongside inline rule blocks. See `examples/orders-service/.claude/skills/repo-conventions/SKILL.md` and `examples/ts-service/.ratchet/checks.yaml` for complete working examples.
+`.ratchet/checks.yaml` is optional and loaded alongside inline rule blocks. See `examples/orders-service/.claude/skills/repo-conventions/SKILL.md` (rules omit `level:` so they default to `shadow` for safe benchmarking; add `level: enforce` or run `ratchet promote` to block) and `examples/ts-service/.ratchet/checks.yaml` for complete working examples.
 
 ---
 
@@ -63,7 +63,7 @@ Flags: `--all`, `--json`, `--strict` (warnings fail), `--fix [--dry-run]` (deter
 | `copilot[:<model-id>]` | GitHub Copilot CLI, headless |
 | `opencode[:<provider/model>]` | OpenCode CLI, headless |
 | `cmd:<executable>` | Local program in place of an agent (for offline tests) |
-| Built-in aliases | `opus`, `sonnet`, `haiku`, `neon`, `flash`, `pro`, `codex`, `gpt5`, `gemini`, `amp`, `amp-rush`, `cursor`, `opencode`, `copilot` |
+| Built-in harnesses & aliases | Harnesses: `claude`, `agy`, `codex`, `cursor`, `gemini`, `amp`, `copilot`, `opencode`; aliases: `opus`, `sonnet`, `haiku`, `neon`, `flash`, `pro`, `gpt5`, `amp-rush` (run `ratchet test --list-models` for the full catalog) |
 
 ### Custom models & drivers (`.ratchet/models.yaml`)
 

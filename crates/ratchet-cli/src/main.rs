@@ -1,4 +1,4 @@
-//! The `ratchet` binary. OWNER D.
+//! The `ratchet` binary.
 //!
 //! `ratchet hook <event>` is dispatched before clap runs, so the hot path
 //! pays for no argument parsing.
@@ -19,11 +19,11 @@ use clap::{Parser, Subcommand};
     version,
     about = "Typecheck your skills.",
     after_help = "Typical workflow:\n  \
-        1. ratchet setup [--level warn|shadow]  One-command onboarding (enforces by default; downgrade anytime)\n  \
-        2. ratchet try <cmd>                    Dry-run a command or --write <path> against loaded rules\n  \
-        3. ratchet lint [--fix --rules]         Static-check skills and insert enforced rule blocks\n  \
-        4. ratchet status                       Review prevented mistakes, shadow hits, and hook sync\n  \
-        5. ratchet demote <id> --to warn|shadow Lower a rule (or `ratchet wrong <id>` to mute locally)"
+        1. ratchet setup [--level warn|shadow]                  One-command onboarding (enforces by default; downgrade anytime)\n  \
+        2. ratchet try <cmd>                                    Dry-run a command or --write <path> against loaded rules\n  \
+        3. ratchet lint [--fix --rules]                         Static-check skills and insert enforced rule blocks\n  \
+        4. ratchet status                                       Review prevented mistakes, shadow hits, and hook sync\n  \
+        5. ratchet demote <id> --to warn|shadow --reason \"...\"  Lower a rule (or `ratchet wrong <id>` to mute locally)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -289,7 +289,7 @@ enum Command {
         /// Apply strictly deterministic, safe fixes (W103/W105 case mismatches, E001 indented fences).
         #[arg(long)]
         fix: bool,
-        /// Also insert shadow ```rule blocks for enforceable W102 unchecked claims (requires --fix).
+        /// Also insert `level: enforce` ```rule blocks for enforceable W102 unchecked claims (requires --fix).
         #[arg(long, requires = "fix")]
         rules: bool,
         /// Preview `--fix` changes without modifying any files.

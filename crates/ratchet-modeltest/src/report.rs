@@ -1,4 +1,4 @@
-//! The table, the evidence lines and the JSON document. OWNER MODELTEST.
+//! The table, the evidence lines and the JSON document.
 //!
 //! Text output (docs/SKILL-FORMAT.md section 8.6):
 //! ```text

@@ -1,4 +1,4 @@
-//! Loading the plan from disk. OWNER FORMAT (was Owner C).
+//! Loading the plan from disk.
 //!
 //! The loaded plan = the rules of `.ratchet/checks.yaml` (when the file
 //! exists) + the rule blocks of the guidance files (`crate::skills`), with

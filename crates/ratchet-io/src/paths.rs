@@ -1,4 +1,4 @@
-//! Where things live. OWNER C.
+//! Where things live.
 
 use std::path::{Component, Path, PathBuf};
 

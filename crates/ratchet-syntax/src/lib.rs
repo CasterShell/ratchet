@@ -1,4 +1,4 @@
-//! ratchet-syntax: parsers of untrusted bytes. OWNER B. Pure: no IO; file
+//! ratchet-syntax: parsers of untrusted bytes. Pure: no IO; file
 //! contents are passed in by the caller.
 #![forbid(unsafe_code)]
 

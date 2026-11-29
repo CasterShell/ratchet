@@ -1,13 +1,13 @@
-//! `ratchet lint [PATH...]`: the static checker of skills. OWNER LINT.
+//! `ratchet lint [PATH...]`: the static checker of skills.
 //!
 //! Contract: docs/SKILL-FORMAT.md section 7 (codes, output, exit status).
 //! This file owns every diagnostic except the E001s the format parser
 //! produces (`ratchet_syntax::skill`), which lint passes through.
 //!
 //! What lint calls and does not reimplement:
-//! - `ratchet_syntax::skill::{parse_skill_file, compile_file}` (Owner
-//!   FORMAT): headings, sections, prose lines, blocks with positions,
-//!   compiled rules with their `examples`, scenarios;
+//! - `ratchet_syntax::skill::{parse_skill_file, compile_file}`: headings,
+//!   sections, prose lines, blocks with positions, compiled rules with
+//!   their `examples`, scenarios;
 //! - `ratchet_io::skills::discover` for the default file set, and
 //!   `ratchet_io::plan::load_sidecar` for the checks.yaml rules (E002,
 //!   E005); `load_plan` would fail on the broken blocks lint must report;
@@ -24,10 +24,10 @@
 //! (E002, E005, W104) inside one repository; a file outside any repository
 //! is compared only with itself.
 //!
-//! The two prose checks (W102, W103) are heuristics. They are tuned on
-//! public skills (bench/lint-public-skills.md) to stay quiet when in
-//! doubt: every exclusion below exists because a real file needed it, and
-//! the table tests at the end of this file hold them in place.
+//! The two prose checks (W102, W103) are heuristics tuned across public
+//! skill repositories to stay quiet when in doubt: every exclusion below
+//! exists because a real file needed it, and the table tests at the end
+//! of this file hold them in place.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;

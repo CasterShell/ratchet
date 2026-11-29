@@ -1,4 +1,4 @@
-//! Command implementations. OWNER D.
+//! Command implementations.
 //!
 //! Exit codes: 0 success, 1 a negative answer (findings, failing fixtures,
 //! doctor problems, nothing written), 2 usage or environment error (from
@@ -914,8 +914,8 @@ fn format_level_counts(rules: &[Rule], fallback: Level) -> String {
 
 fn level_guidance_line(level: Level) -> &'static str {
     match level {
-        Level::Enforce => "Enforcing by default. Downgrade any rule: `ratchet demote <id> --to warn|shadow` (or `ratchet wrong <id>` to mute locally).",
-        Level::Warn => "Installed at warn. Enforce anytime with `ratchet promote <id> --to enforce`, or silence with `ratchet demote <id> --to shadow`.",
+        Level::Enforce => "Enforcing by default. Downgrade any rule: `ratchet demote <id> --to warn|shadow --reason \"...\"` (or `ratchet wrong <id>` to mute locally).",
+        Level::Warn => "Installed at warn. Enforce anytime with `ratchet promote <id> --to enforce`, or silence with `ratchet demote <id> --to shadow --reason \"...\"`.",
         Level::Shadow => "Installed at shadow (observing silently). Run `ratchet status` to review hits and `ratchet promote <id> --to warn|enforce` when ready.",
     }
 }
@@ -3012,7 +3012,7 @@ fn add_pack(
     if level < Level::Enforce {
         outln!("Next: `ratchet test` verifies fixtures; `ratchet status` tracks hits; `ratchet promote <id> --to warn|enforce` raises enforcement.");
     } else {
-        outln!("Next: `ratchet test` verifies fixtures; `ratchet status` tracks prevented mistakes. Downgrade any rule: `ratchet demote <id> --to warn|shadow` (or `ratchet wrong <id>`).");
+        outln!("Next: `ratchet test` verifies fixtures; `ratchet status` tracks prevented mistakes. Downgrade any rule: `ratchet demote <id> --to warn|shadow --reason \"...\"` (or `ratchet wrong <id>`).");
     }
     Ok(0)
 }
@@ -3118,11 +3118,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Check ratchet binary
+      - name: Install ratchet
         run: |
           if ! command -v ratchet >/dev/null 2>&1; then
-            echo \"Install the ratchet binary (e.g. cargo install --locked ratchet-cli) before this step.\" >&2
-            exit 1
+            curl -fsSL https://raw.githubusercontent.com/itsthecsguy/ratchet/main/scripts/install.sh | sh
+            echo \"$HOME/.local/bin\" >> \"$GITHUB_PATH\"
           fi
 
       - name: Lint guidance files

@@ -1,5 +1,5 @@
 //! Freshness: "tests passed after the last in-scope change", decided from
-//! recorded evidence. OWNER B. Pure.
+//! recorded evidence. Pure.
 
 use std::collections::BTreeMap;
 

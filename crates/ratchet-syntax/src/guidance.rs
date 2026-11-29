@@ -1,5 +1,5 @@
 //! Guidance prose: frontmatter and normative sentence splitting, used by
-//! `ratchet init`. OWNER B. Guidance files are never modified.
+//! `ratchet init`. Guidance files are never modified.
 
 /// One sentence of a guidance file.
 #[derive(Debug, Clone, PartialEq, Eq)]

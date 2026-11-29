@@ -1,5 +1,5 @@
 //! The CLI and the hook entry on a repository whose rules live only in
-//! rule blocks (no `.ratchet/checks.yaml`). OWNER FORMAT.
+//! rule blocks (no `.ratchet/checks.yaml`).
 //!
 //! Each test has its own temp repository and its own state directory, and
 //! drives the built binary as a user and a harness would.

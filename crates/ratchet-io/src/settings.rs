@@ -1,4 +1,4 @@
-//! The hooks block in `.claude/settings.local.json`. OWNER C.
+//! The hooks block in `.claude/settings.local.json`.
 //!
 //! The file is plain JSON owned by the user; Ratchet edits only its own
 //! handlers and keeps every other key and handler as it found them.

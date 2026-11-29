@@ -1,4 +1,4 @@
-//! ratchet-io: everything impure. OWNER C. `git` children (read-only, exec
+//! ratchet-io: everything impure. `git` children (read-only, exec
 //! form, `GIT_OPTIONAL_LOCKS=0`), the state directory, the event log, session
 //! records, the unified 9-harness hook adapter registry (`harness`), per-harness
 //! hook adapters (`settings`, `antigravity`, `codex`, `cursor`, `gemini`, `amp`,

@@ -1,5 +1,4 @@
-//! ratchet-modeltest: `ratchet test --models`. OWNER MODELTEST (the whole
-//! crate, plus `crates/ratchet-cli/tests/model_test.rs`).
+//! ratchet-modeltest: `ratchet test --models`.
 //!
 //! Runs every scenario of the loaded plan against real agents, each run in
 //! a throwaway copy of the working tree with Ratchet's hooks observing,
@@ -9,8 +8,7 @@
 //!
 //! Layout:
 //! - `spec`: `--models` values and aliases;
-//! - `driver`: how each agent CLI is started and its stream read
-//!   (copied from `bench/run.py` and `bench/judge.py`), plus `cmd:`;
+//! - `driver`: how each agent CLI is started and its stream read, plus `cmd:`;
 //! - `sandbox`: copy, git baseline, setup, hooks, state directory;
 //! - `verdict`: held / broke / error per rule from what a run left behind;
 //! - `report`: the table, the evidence lines and the JSON.

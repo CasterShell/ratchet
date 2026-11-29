@@ -1,5 +1,5 @@
 //! ratchet-shell: an iterative shell lexer for command boundaries, quoting,
-//! `sh -c` and known launchers. OWNER A. Pure; never panics on any input.
+//! `sh -c` and known launchers. Pure; never panics on any input.
 //!
 //! Two passes, both iterative:
 //! 1. `tokenize` turns one script into words, operators, parentheses and

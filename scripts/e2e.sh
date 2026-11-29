@@ -1213,6 +1213,8 @@ expect_contains "git-hook status reports not installed" "not installed" "$o"
 o="$(rt9 ci init --print)"; c=$?
 expect_code "ci init --print" 0 "$c" "$o"
 expect_contains "ci workflow has fetch-depth: 0" "fetch-depth: 0" "$o"
+expect_contains "ci workflow sets contents: read permissions" "contents: read" "$o"
+expect_contains "ci workflow installs via install.sh" "scripts/install.sh" "$o"
 expect_contains "ci workflow runs ratchet check --ci" "ratchet check --ci" "$o"
 
 # 7. doctor --fix --json repairs stale hooks and corrupt cache.

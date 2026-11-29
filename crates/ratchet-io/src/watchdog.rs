@@ -1,4 +1,4 @@
-//! The watchdog: exit 0 at the internal deadline. OWNER C.
+//! The watchdog: exit 0 at the internal deadline.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;

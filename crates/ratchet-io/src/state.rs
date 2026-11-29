@@ -1,5 +1,4 @@
 //! The state directory: event log, session records, overrides, breaker.
-//! OWNER C.
 //!
 //! Layout under `paths::state_dir(root)`:
 //!
