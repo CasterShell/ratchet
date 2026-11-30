@@ -518,8 +518,17 @@ fn handle_stale_stamp(
                 None
             }
         }
-        HookEventName::PreToolUse if !quiet && !warned.contains("stale-hooks") => {
-            Some(STALE_MANUAL_MSG.to_owned())
+        // A plan with only action rules registers no SessionStart or Stop
+        // handler, so this is the only place its block can be repaired, for
+        // example after an upgrade changed which handlers a rule needs.
+        // Debounced per stamp, like the others.
+        HookEventName::PreToolUse => {
+            let synced = auto_resync_hooks(root, state_dir, plan, harness, expected);
+            if !quiet && !warned.contains("stale-hooks") {
+                Some(if synced { STALE_UPDATED_MSG } else { STALE_MANUAL_MSG }.to_owned())
+            } else {
+                None
+            }
         }
         _ => None,
     }
@@ -886,12 +895,81 @@ fn ordered_level_findings<'a>(
     selected
 }
 
-/// Returns the matching command when an agent attempts to invoke `ratchet approve`
-/// itself through a Bash tool call. Human-only approvals must never be self-granted.
-fn self_approval_command(commands: &[SimpleCommand]) -> Option<&SimpleCommand> {
-    commands.iter().find(|cmd| {
-        cmd.program == "ratchet"
-            && cmd.args.iter().find(|a| !a.starts_with('-')).map(String::as_str) == Some("approve")
+/// Why a `ratchet` command is the human's to run, not the agent's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HumanOnly {
+    /// `approve`: grants a one-shot waiver.
+    Approve,
+    /// `wrong`, `off`, `demote`, `uninstall`, `git-hook uninstall`: lowers
+    /// or removes a guardrail.
+    Lower,
+    /// `sync --bin`, `init --bin`, or a `RATCHET_BIN=` assignment: points
+    /// every hook at another program.
+    HookBinary,
+    /// The subcommand, or an argument of `sync` / `init` / `git-hook`, is an
+    /// expansion (`ratchet $cmd`, `ratchet sync $flag`), so it cannot be read.
+    Unreadable,
+}
+
+impl HumanOnly {
+    fn why(self) -> &'static str {
+        match self {
+            HumanOnly::Approve => "Only the human can approve a blocked command. Tell the user to run `ratchet approve` (or `!ratchet approve` in Claude Code). Do not run it yourself.",
+            HumanOnly::Lower => "Only the human can disable, mute, or demote Ratchet rules. Tell the user why the rule fired so they can run the override themselves. Do not run it yourself.",
+            HumanOnly::HookBinary => "Only the human can change which program the hooks call. Run `ratchet sync` without `--bin` or `RATCHET_BIN`, or tell the user. Do not run it yourself.",
+            HumanOnly::Unreadable => "This `ratchet` command hides its subcommand or a flag behind an expansion, so it cannot be checked. Write it literally.",
+        }
+    }
+}
+
+/// Returns the first command, with the reason, where the agent invokes a
+/// human-only Ratchet control command through a Bash tool call.
+///
+/// The `ratchet` program is matched by name, whatever directory the command
+/// runs in; the subcommand is the first argument that is not a flag (the CLI
+/// has no global flag that takes a value).
+///
+/// `ratchet off --help` only prints usage and is let through, but only when
+/// nothing else follows the subcommand, and never for `approve`: its command
+/// words are taken verbatim (a trailing variadic argument), so in
+/// `ratchet approve psql -h db` the `-h` belongs to the approved command.
+fn self_tamper_command(commands: &[SimpleCommand]) -> Option<(&SimpleCommand, HumanOnly)> {
+    // `RATCHET_BIN` set anywhere on the line (`export`, `declare -x`,
+    // `env`, or a leading assignment) reaches a `ratchet` command on it.
+    let sets_hook_binary = commands.iter().any(|c| {
+        c.env.iter().any(|(name, _)| name == "RATCHET_BIN") || c.args.iter().any(|a| a.starts_with("RATCHET_BIN="))
+    });
+    let expands = |word: &str| word.contains('$') || word.contains('`');
+    commands.iter().find_map(|cmd| {
+        if cmd.program != "ratchet" {
+            return None;
+        }
+        if sets_hook_binary {
+            return Some((cmd, HumanOnly::HookBinary));
+        }
+        let before_dashes = || cmd.args.iter().take_while(|a| a.as_str() != "--");
+        let mut words = cmd.args.iter().filter(|a| !a.starts_with('-')).map(String::as_str);
+        let sub = words.next()?;
+        if expands(sub) {
+            return Some((cmd, HumanOnly::Unreadable));
+        }
+        let kind = match sub {
+            "approve" => HumanOnly::Approve,
+            "wrong" | "off" | "demote" | "uninstall" => HumanOnly::Lower,
+            // These take only flags and fixed words, so an expansion among
+            // their arguments can only be hiding one (`sync $f`, `git-hook $x`).
+            "git-hook" | "sync" | "init" if cmd.args.iter().any(|a| expands(a)) => HumanOnly::Unreadable,
+            "git-hook" => match words.next() {
+                Some("uninstall") => HumanOnly::Lower,
+                _ => return None,
+            },
+            "sync" | "init" if before_dashes().any(|a| a == "--bin" || a.starts_with("--bin=")) => HumanOnly::HookBinary,
+            _ => return None,
+        };
+        let only_usage = kind == HumanOnly::Lower
+            && words.next().is_none()
+            && before_dashes().any(|a| a == "--help" || a == "-h");
+        (!only_usage).then_some((cmd, kind))
     })
 }
 
@@ -911,16 +989,17 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
         // counting those would trip the breaker on a healthy session.
         ToolCall::Other { .. } => return Ok(HookOutput::silent()),
     };
+    // Every repo-relative path a write call names: as typed, and as resolved
+    // through symlinks. Empty for other tools.
+    let mut write_targets: Vec<String> = Vec::new();
     let (findings, commands): (Vec<Finding>, Vec<SimpleCommand>) = match tool_call {
         ToolCall::Bash { command } => {
             let lexed = ratchet_shell::lex(&command);
-            // Unconditionally prevent an agent from self-approving blocked commands.
+            // Unconditionally prevent an agent from self-approving or disabling Ratchet guardrails.
             if ctx.pattern.is_none() || ctx.pattern == Some("ratchet") {
-                if let Some(cmd) = self_approval_command(&lexed.commands) {
+                if let Some((cmd, kind)) = self_tamper_command(&lexed.commands) {
                     let text = render::sanitize(&cmd.text);
-                    let reason = format!(
-                        "ratchet: blocked `{text}`\n  why    Only the human can approve a blocked command. Tell the user to run `ratchet approve` (or `!ratchet approve` in Claude Code). Do not run it yourself."
-                    );
+                    let reason = format!("ratchet: blocked `{text}`\n  why    {}", kind.why());
                     return Ok(HookOutput::deny(clip(&reason, DENY_MAX_BYTES)));
                 }
             }
@@ -937,7 +1016,12 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
             // unterminated quote, over a cap). The call proceeds; the gap is
             // recorded so `status` can show it. Not a fail-open: it must not
             // trip the breaker.
-            if lexed.is_opaque() && !findings.iter().any(|f| matches!(f.level, Level::Enforce | Level::Ask)) {
+            // Only when some rule reads commands: the human-only guard also
+            // runs in plans that have none, and there nothing was missed.
+            if lexed.is_opaque()
+                && !findings.iter().any(|f| matches!(f.level, Level::Enforce | Level::Ask))
+                && ctx.plan.rules_of(Kind::Action).any(|r| r.action().is_some_and(|a| !a.matcher.is_path_write()))
+            {
                 let reasons: Vec<String> = lexed.opaque.iter().map(|o| format!("{o:?}")).collect();
                 log_event(
                     ctx,
@@ -952,20 +1036,25 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
         }
         ToolCall::Write { tool, file_path } => {
             let cwd = if input.cwd.is_empty() { ctx.root } else { Path::new(&input.cwd) };
-            let findings = match paths::repo_relative(ctx.root, cwd, &file_path) {
-                Some(rel) => {
-                    let mut findings = action::evaluate_write(ctx.plan, &tool, &rel);
-                    // One handler per glob: the first matching glob of a
-                    // rule owns its finding.
-                    if let Some(glob) = ctx.pattern {
-                        findings.retain(|f| {
-                            ctx.plan.rule(&f.rule_id).and_then(|r| action::first_write_glob(r, &rel)) == Some(glob)
-                        });
-                    }
-                    findings
+            let mut findings = Vec::new();
+            let mut seen_rules = BTreeSet::new();
+            write_targets = paths::repo_relative_targets(ctx.root, cwd, &file_path);
+            for rel in &write_targets {
+                let rel = rel.as_str();
+                let mut target_findings = action::evaluate_write(ctx.plan, &tool, rel);
+                // One handler per glob: the first matching glob of a
+                // rule owns its finding.
+                if let Some(glob) = ctx.pattern {
+                    target_findings.retain(|f| {
+                        ctx.plan.rule(&f.rule_id).and_then(|r| action::first_write_glob(r, rel)) == Some(glob)
+                    });
                 }
-                None => Vec::new(),
-            };
+                for f in target_findings {
+                    if seen_rules.insert(f.rule_id.clone()) {
+                        findings.push(f);
+                    }
+                }
+            }
             (findings, Vec::new())
         }
         ToolCall::Other { .. } => unreachable!(),
@@ -992,7 +1081,30 @@ pub fn pre_tool_use(ctx: &Ctx<'_>, input: &PreToolUseInput) -> anyhow::Result<Ho
             })
             .collect();
         let now = state::now_secs();
-        if state::consume_waiver_batch(ctx.state_dir, &needed, input.tool_use_id.as_deref(), now) {
+        let tool_use_id = input.tool_use_id.as_deref();
+        let mut approved = state::consume_waiver_batch(ctx.state_dir, &needed, tool_use_id, now);
+        if !approved {
+            // A write denied under its resolved path (`secrets/new.json`) may
+            // have been approved under the path the agent typed
+            // (`cfg/new.json`), or the other way round. An approval stands
+            // in for a finding only when both name the same file: one typed
+            // path can also name two different files (`d/../.env` when `d`
+            // is a link), and approving one of them approves only that one.
+            for alias in &write_targets {
+                let by_alias: Vec<(&str, &str, &str)> = needed
+                    .iter()
+                    .map(|&(rule, subject, kind)| {
+                        let same = kind == "write" && paths::same_write_target(ctx.root, subject, alias);
+                        (rule, if same { alias.as_str() } else { subject }, kind)
+                    })
+                    .collect();
+                if by_alias != needed && state::consume_waiver_batch(ctx.state_dir, &by_alias, tool_use_id, now) {
+                    approved = true;
+                    break;
+                }
+            }
+        }
+        if approved {
             let mut session_for_clear = if !ctx.quiet && state::has_pending_deny(ctx.state_dir, session_id) {
                 state::load_session(ctx.state_dir, session_id).ok()
             } else {

@@ -164,14 +164,16 @@ pub fn hook_binary_path() -> PathBuf {
 }
 
 /// Lexical normalisation: drops `.`, resolves `..` against earlier
-/// components. `None` when `..` would climb above the root.
+/// components. In an absolute path `..` at the root stays at the root, as
+/// in POSIX and in every path library a writing tool uses (`/a/../../b` is
+/// `/b`). `None` only when a relative path would climb above its start.
 fn normalize(path: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     for c in path.components() {
         match c {
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() {
+                if !out.pop() && !out.has_root() {
                     return None;
                 }
             }
@@ -203,6 +205,125 @@ pub fn repo_relative(root: &Path, cwd: &Path, path: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+/// How many symlinks `resolve_write_target` follows by hand before giving
+/// up. The kernel's own limit is 40; a loop ends here instead of hanging
+/// (a hook that hangs fails open).
+const MAX_LINK_HOPS: usize = 40;
+
+/// Where a write to `abs` would land: `abs` with every symlink on the way
+/// resolved, including the last component.
+///
+/// `std::fs::canonicalize` answers this only when the whole path exists. A
+/// new file under a symlinked directory, and a symlink whose target does not
+/// exist yet (`notes.txt -> .env.local`, which a write would create), both
+/// make it fail. So when it fails the path is walked one component at a
+/// time: an existing symlink that cannot be canonicalised is followed one
+/// hop by hand, and from the first component that does not exist the rest is
+/// appended to its canonical parent. `None` when nothing can be resolved, or
+/// after `MAX_LINK_HOPS` hand-followed links (a loop).
+fn resolve_write_target(abs: &Path) -> Option<PathBuf> {
+    let mut path = abs.to_path_buf();
+    for _ in 0..=MAX_LINK_HOPS {
+        if let Ok(canonical) = std::fs::canonicalize(&path) {
+            return Some(canonical);
+        }
+        let comps: Vec<Component<'_>> = path.components().collect();
+        let mut cur = PathBuf::new();
+        let mut next: Option<PathBuf> = None;
+        for (i, comp) in comps.iter().enumerate() {
+            cur.push(comp.as_os_str());
+            let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+                // `cur` does not exist: everything before it does, and has
+                // no dangling link (those are handled below).
+                let parent = cur.parent().filter(|p| !p.as_os_str().is_empty())?;
+                let mut base = std::fs::canonicalize(parent).ok()?;
+                for rest in &comps[i..] {
+                    base.push(rest.as_os_str());
+                }
+                let tail_climbs = comps[i..].iter().any(|c| matches!(c, Component::ParentDir));
+                let normalized = normalize(&base)?;
+                if !tail_climbs {
+                    return Some(normalized);
+                }
+                // `missing/../cfg/x`: a writer that creates parents, or one
+                // that tidies the path first, ends up at `cfg/x`, and `cfg`
+                // may be a link. Resolve what is left.
+                next = Some(normalized);
+                break;
+            };
+            if meta.file_type().is_symlink() && std::fs::canonicalize(&cur).is_err() {
+                // A link to something that does not exist (yet), or a loop.
+                let target = std::fs::read_link(&cur).ok()?;
+                let mut followed = match cur.parent() {
+                    Some(parent) if !target.is_absolute() => parent.join(target),
+                    _ => target,
+                };
+                for rest in &comps[i + 1..] {
+                    followed.push(rest.as_os_str());
+                }
+                next = Some(followed);
+                break;
+            }
+        }
+        path = next?;
+    }
+    None
+}
+
+/// Returns all repo-relative targets of a path a tool is about to write (or
+/// read): the lexical path (from `repo_relative`) plus, when symlink
+/// resolution maps the file or a directory on the way to a different path
+/// inside the canonical repo root, that resolved repo-relative path as well.
+/// Rules are evaluated against every entry, so a link to a protected file
+/// is judged as the file it points to. Hard links cannot be seen this way.
+pub fn repo_relative_targets(root: &Path, cwd: &Path, path: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(rel) = repo_relative(root, cwd, path) {
+        out.push(rel);
+    }
+    if path.is_empty() {
+        return out;
+    }
+    let p = Path::new(path);
+    let abs = if p.is_absolute() { p.to_path_buf() } else { cwd.join(p) };
+    let canon_root = std::fs::canonicalize(root).ok().or_else(|| normalize(root));
+    let Some(canon_root) = canon_root else {
+        return out;
+    };
+    // Two readings of `a/../b` when `a` is a link: the kernel climbs from
+    // the link's target, while a tool that tidies the path first (most do)
+    // climbs from where the link sits. Either may be the one that writes.
+    let lexical = normalize(&abs);
+    let readings = [Some(abs.clone()), lexical.filter(|l| *l != abs)];
+    for reading in readings.into_iter().flatten() {
+        let Some(target) = resolve_write_target(&reading) else { continue };
+        let Ok(rel) = target.strip_prefix(&canon_root) else { continue };
+        let Some(parts) = rel.components().map(|c| c.as_os_str().to_str()).collect::<Option<Vec<_>>>() else { continue };
+        if parts.is_empty() {
+            continue;
+        }
+        let joined = parts.join("/");
+        if !out.contains(&joined) {
+            out.push(joined);
+        }
+    }
+    out
+}
+
+/// True when repo-relative paths `a` and `b` name the same file once
+/// symlinks are resolved (`cfg/new.json` and `secrets/new.json` with
+/// `cfg -> secrets`). Two readings of one typed path can name different
+/// files (`d/../.env` with `d` a link); those are not the same.
+pub fn same_write_target(root: &Path, a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    match (resolve_write_target(&root.join(a)), resolve_write_target(&root.join(b))) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,6 +339,104 @@ mod tests {
         assert_eq!(repo_relative(root, root, "../other/x"), None);
         assert_eq!(repo_relative(root, root, "/r/repo"), None);
         assert_eq!(repo_relative(root, root, ""), None);
+        // `..` at the filesystem root stays there, so a path that climbs
+        // past it and comes back down still names the file in the repo.
+        assert_eq!(repo_relative(root, root, "/nope/../../r/repo/secrets/new.json").as_deref(), Some("secrets/new.json"));
+        assert_eq!(repo_relative(root, root, "nope/../../../../../../../r/repo/.env").as_deref(), Some(".env"));
+        assert_eq!(normalize(Path::new("/../..")), Some(PathBuf::from("/")));
+        assert_eq!(normalize(Path::new("a/../..")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_relative_targets_resolves_symlink_to_protected_file() {
+        let dir = crate::testutil::temp_dir("paths-write-symlink");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join(".env"), "SECRET=1\n").unwrap();
+        std::os::unix::fs::symlink(dir.join(".env"), dir.join("src/alias.txt")).unwrap();
+        let targets = repo_relative_targets(&dir, &dir, "src/alias.txt");
+        assert_eq!(targets, vec!["src/alias.txt", ".env"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_relative_targets_follows_dangling_chained_and_directory_links() {
+        use std::os::unix::fs::symlink;
+        let dir = crate::testutil::temp_dir("paths-write-links");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("secrets/deep")).unwrap();
+
+        // A link to a protected file that does not exist yet: the write
+        // would create `.env.local`.
+        symlink("../.env.local", dir.join("src/dangling.txt")).unwrap();
+        assert_eq!(repo_relative_targets(&dir, &dir, "src/dangling.txt"), vec!["src/dangling.txt", ".env.local"]);
+
+        // A chain of links ending at a file that does not exist.
+        symlink("b.txt", dir.join("src/a.txt")).unwrap();
+        symlink("../secrets/new.json", dir.join("src/b.txt")).unwrap();
+        assert_eq!(repo_relative_targets(&dir, &dir, "src/a.txt"), vec!["src/a.txt", "secrets/new.json"]);
+
+        // A new file, in new directories, under a symlinked directory.
+        symlink("secrets", dir.join("cfg")).unwrap();
+        assert_eq!(repo_relative_targets(&dir, &dir, "cfg/new/dir/x.json"), vec!["cfg/new/dir/x.json", "secrets/new/dir/x.json"]);
+
+        // `..` after a link is resolved as the kernel does (from the link's
+        // target), not lexically.
+        symlink("secrets/deep", dir.join("deep-link")).unwrap();
+        assert_eq!(repo_relative_targets(&dir, &dir, "deep-link/../prod.json"), vec!["prod.json", "secrets/prod.json"]);
+
+        // A missing component followed by `..`, then a link: both a writer
+        // that creates parents and one that tidies the path land in `secrets`.
+        assert_eq!(repo_relative_targets(&dir, &dir, "nope/../cfg/new.json"), vec!["cfg/new.json", "secrets/new.json"]);
+        // `..` after a link, read both ways: from the link's target
+        // (`secrets/cfg/...`, the kernel) and from where the link sits
+        // (`cfg/...`, a tidied path), which is itself a link.
+        assert_eq!(
+            repo_relative_targets(&dir, &dir, "deep-link/../cfg/new.json"),
+            vec!["cfg/new.json", "secrets/cfg/new.json", "secrets/new.json"]
+        );
+
+        // Climbing past the filesystem root and back into the repository,
+        // through a component that does not exist.
+        let climb = format!("nope/{}{}/secrets/new.json", "../".repeat(40), dir.strip_prefix("/").unwrap().display());
+        assert_eq!(repo_relative_targets(&dir, &dir, &climb), vec!["secrets/new.json"]);
+        let climb_link = format!("/nonexistent/../../{}/cfg/new.json", dir.strip_prefix("/").unwrap().display());
+        assert_eq!(repo_relative_targets(&dir, &dir, &climb_link), vec!["cfg/new.json", "secrets/new.json"]);
+
+        // Same file under two names, and two different files from one path.
+        assert!(same_write_target(&dir, "cfg/new.json", "secrets/new.json"));
+        assert!(same_write_target(&dir, "src/dangling.txt", ".env.local"));
+        assert!(!same_write_target(&dir, "prod.json", "secrets/prod.json"));
+        assert!(!same_write_target(&dir, "cfg/new.json", "secrets/other.json"));
+
+        // A dangling directory link.
+        symlink("secrets/not-yet", dir.join("later")).unwrap();
+        assert_eq!(repo_relative_targets(&dir, &dir, "later/x.json"), vec!["later/x.json", "secrets/not-yet/x.json"]);
+
+        // A loop ends, with the lexical path only.
+        symlink("loop-b", dir.join("loop-a")).unwrap();
+        symlink("loop-a", dir.join("loop-b")).unwrap();
+        assert_eq!(repo_relative_targets(&dir, &dir, "loop-a"), vec!["loop-a"]);
+        assert_eq!(repo_relative_targets(&dir, &dir, "loop-a/x"), vec!["loop-a/x"]);
+
+        // A link that leaves the repository adds nothing; a link from
+        // outside into it is judged as the file it reaches.
+        let outside = crate::testutil::temp_dir("paths-write-links-outside");
+        symlink(outside.join("elsewhere.txt"), dir.join("src/out.txt")).unwrap();
+        assert_eq!(repo_relative_targets(&dir, &dir, "src/out.txt"), vec!["src/out.txt"]);
+        std::fs::write(dir.join(".env"), "SECRET=1\n").unwrap();
+        symlink(dir.join(".env"), outside.join("in.txt")).unwrap();
+        assert_eq!(repo_relative_targets(&dir, &dir, outside.join("in.txt").to_str().unwrap()), vec![".env"]);
+
+        // No link anywhere: one entry, existing file or not.
+        std::fs::write(dir.join("src/plain.ts"), "x").unwrap();
+        assert_eq!(repo_relative_targets(&dir, &dir, "src/plain.ts"), vec!["src/plain.ts"]);
+        assert_eq!(repo_relative_targets(&dir, &dir, "src/new/plain.ts"), vec!["src/new/plain.ts"]);
+        assert!(repo_relative_targets(&dir, &dir, "").is_empty());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
     }
 
     #[test]
