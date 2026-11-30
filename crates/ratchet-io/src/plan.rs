@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::skills::{self, SkillSet};
+use crate::user_guidance::{self, UserGuidance};
 use crate::{git, paths, state};
 
 /// Guidance files larger than this are not searched for quotes.
@@ -43,6 +44,15 @@ pub struct Loaded {
     /// The scenario blocks of the guidance files, in (file, line) order,
     /// names unique.
     pub scenarios: Vec<Scenario>,
+    /// One line per personal rule that a repository rule with the same id
+    /// replaced (`<id>: the personal rule at ... is replaced by ...`). Also
+    /// among `warnings`; kept apart so the plan cache can hand it to the
+    /// hooks, which tell it once per session.
+    pub replaced: Vec<String>,
+    /// One `file:line: problem` line per personal rule that was left out
+    /// (also among `warnings`), in the form the plan cache keeps in
+    /// `CachedPlan::Ready::skipped`.
+    pub skipped: Vec<String>,
 }
 
 fn sidecar_origins(plan: &Plan) -> Origins {
@@ -105,8 +115,33 @@ struct Combined {
     origins: Origins,
     scenarios: Vec<Scenario>,
     /// E001 of blocks that did not compile, E002 of later definitions of an
-    /// id, E001 of scenarios that target an unknown rule. Sorted.
+    /// id, E001 of scenarios that target an unknown rule. Sorted. Repository
+    /// files only.
     problems: Vec<skill_types::Diagnostic>,
+    /// The same for the personal files: never fatal (a typo in a personal
+    /// file must not break every repository), the rule is left out.
+    user_problems: Vec<skill_types::Diagnostic>,
+    /// One `(id, message)` per personal rule that a repository rule with the
+    /// same id replaced: told by `status`, `sync` and `doctor`.
+    replaced: Vec<(String, String)>,
+}
+
+/// The opt-in user-wide guidance files, compiled on their own. Kept apart
+/// from the repository's set, so a path found by discovery is always a
+/// repository file (a directory named `~` in a repository included).
+#[derive(Debug, Clone, Default)]
+struct UserSet {
+    set: SkillSet,
+    /// Source (`~/...` or absolute) -> SHA-256 of each personal file read.
+    hashes: BTreeMap<String, String>,
+}
+
+/// Where an earlier definition of an id lives, for a message.
+fn whereabouts(origin: &RuleOrigin) -> String {
+    match origin {
+        RuleOrigin::Sidecar => format!("in {}", paths::CHECKS_FILE),
+        RuleOrigin::Block { file, line } | RuleOrigin::User { file, line } => format!("at {file}:{line}"),
+    }
 }
 
 fn rule_block_count(set: &SkillSet) -> usize {
@@ -120,17 +155,26 @@ fn in_scenario_block(set: &SkillSet, d: &skill_types::Diagnostic) -> bool {
     })
 }
 
-/// `Plan::source_hash`: the checks.yaml hash alone when no guidance file
-/// has a rule block (so existing hook stamps stay valid); otherwise a hash
-/// over the checks.yaml hash and each such file.
-fn source_hash(sidecar_hash: Option<&str>, set: &SkillSet, hashes: &BTreeMap<String, String>) -> String {
-    let with_blocks: Vec<&str> = set
+/// The files of `set` that hold a rule block, sorted.
+fn files_with_blocks(set: &SkillSet) -> Vec<&str> {
+    let mut paths: Vec<&str> = set
         .files
         .iter()
         .filter(|f| f.blocks.iter().any(|b| b.kind == BlockKind::Rule))
         .map(|f| f.path.as_str())
         .collect();
-    if with_blocks.is_empty() {
+    paths.sort_unstable();
+    paths
+}
+
+/// `Plan::source_hash`: the checks.yaml hash alone when no guidance file
+/// has a rule block (so existing hook stamps stay valid); otherwise a hash
+/// over the checks.yaml hash and each such file, the personal files after
+/// a marker of their own.
+fn source_hash(sidecar_hash: Option<&str>, set: &SkillSet, hashes: &BTreeMap<String, String>, user: &UserSet) -> String {
+    let repo_files = files_with_blocks(set);
+    let user_files = files_with_blocks(&user.set);
+    if repo_files.is_empty() && user_files.is_empty() {
         return sidecar_hash.unwrap_or_default().to_owned();
     }
     let mut hasher = Sha256::new();
@@ -138,12 +182,19 @@ fn source_hash(sidecar_hash: Option<&str>, set: &SkillSet, hashes: &BTreeMap<Str
         Some(hash) => hasher.update(hash.as_bytes()),
         None => hasher.update([b'0'; 64]),
     }
-    let mut sorted = with_blocks;
-    sorted.sort_unstable();
-    for path in sorted {
+    let mut add = |path: &str, hashes: &BTreeMap<String, String>| {
         hasher.update(path.as_bytes());
         hasher.update([0u8]);
         hasher.update(hashes.get(path).map(String::as_bytes).unwrap_or_default());
+    };
+    for path in repo_files {
+        add(path, hashes);
+    }
+    if !user_files.is_empty() {
+        add("\0user", &BTreeMap::new());
+        for path in user_files {
+            add(path, &user.hashes);
+        }
     }
     paths::hex(&hasher.finalize())
 }
@@ -168,10 +219,20 @@ fn unique_names(scenarios: &mut [Scenario]) {
     }
 }
 
+fn duplicate_id(id: &str, file: &str, line: u32, first: &RuleOrigin) -> skill_types::Diagnostic {
+    skill_types::Diagnostic::new(Code::E002, file, Pos::new(line, 1), format!("rule `{id}` is already defined {}", whereabouts(first)))
+        .with_hint("give one of the two its own `id:`")
+        .with_rule(id)
+}
+
 /// `sidecar` is the parsed checks.yaml (rules in file order) when there is
 /// one. The first definition of an id wins: checks.yaml, then blocks in
-/// (file, line) order.
-fn combine(sidecar: Option<Plan>, set: &SkillSet, hashes: &BTreeMap<String, String>) -> Combined {
+/// (file, line) order. The personal rules of `user` come last: a
+/// repository rule with the same id wins and the personal rule it replaces
+/// is reported in `replaced` (personal rules must not break a repository
+/// that happens to use the same id, and must not be switched off silently
+/// either). Scenario blocks of personal files are not loaded.
+fn combine(sidecar: Option<Plan>, set: &SkillSet, hashes: &BTreeMap<String, String>, user: &UserSet) -> Combined {
     let sidecar_hash = sidecar.as_ref().map(|p| p.source_hash.clone());
     let version = sidecar.as_ref().map(|p| p.version).unwrap_or(SCHEMA_VERSION);
     let mut rules: Vec<Rule> = sidecar.map(|p| p.rules).unwrap_or_default();
@@ -180,20 +241,7 @@ fn combine(sidecar: Option<Plan>, set: &SkillSet, hashes: &BTreeMap<String, Stri
     for block in &set.rules {
         let RuleOrigin::Block { file, line } = &block.origin else { continue };
         if let Some(first) = origins.get(&block.rule.id) {
-            let whereabouts = match first {
-                RuleOrigin::Sidecar => format!("in {}", paths::CHECKS_FILE),
-                RuleOrigin::Block { file, line } => format!("at {file}:{line}"),
-            };
-            problems.push(
-                skill_types::Diagnostic::new(
-                    Code::E002,
-                    file,
-                    Pos::new(*line, 1),
-                    format!("rule `{}` is already defined {whereabouts}", block.rule.id),
-                )
-                .with_hint("give one of the two its own `id:`")
-                .with_rule(&block.rule.id),
-            );
+            problems.push(duplicate_id(&block.rule.id, file, *line, first));
             continue;
         }
         origins.insert(block.rule.id.clone(), block.origin.clone());
@@ -201,35 +249,102 @@ fn combine(sidecar: Option<Plan>, set: &SkillSet, hashes: &BTreeMap<String, Stri
     }
     let mut scenarios = set.scenarios.clone();
     unique_names(&mut scenarios);
+    // Before the personal rules: a repository scenario must not depend on
+    // a rule that only this machine has.
     problems.extend(ratchet_syntax::skill::unknown_scenario_rules(&scenarios, &|id| origins.contains_key(id)));
     problems.sort();
-    let source_hash = source_hash(sidecar_hash.as_deref(), set, hashes);
-    Combined { plan: Plan { version, rules, source_hash }, origins, scenarios, problems }
+
+    let mut user_problems: Vec<skill_types::Diagnostic> =
+        user.set.diagnostics.iter().filter(|d| !in_scenario_block(&user.set, d)).cloned().collect();
+    let mut replaced = Vec::new();
+    for block in &user.set.rules {
+        let RuleOrigin::Block { file, line } = &block.origin else { continue };
+        let id = &block.rule.id;
+        match origins.get(id) {
+            Some(first @ RuleOrigin::User { .. }) => user_problems.push(duplicate_id(id, file, *line, first)),
+            Some(repo) => replaced.push((
+                id.clone(),
+                format!("the personal rule at {file}:{line} is replaced by the repository rule {}", whereabouts(repo)),
+            )),
+            None => {
+                origins.insert(id.clone(), RuleOrigin::User { file: file.clone(), line: *line });
+                rules.push(block.rule.clone());
+            }
+        }
+    }
+    user_problems.sort();
+    let source_hash = source_hash(sidecar_hash.as_deref(), set, hashes, user);
+    let replaces_personal = !replaced.is_empty();
+    Combined {
+        plan: Plan { version, rules, source_hash, replaces_personal },
+        origins,
+        scenarios,
+        problems,
+        user_problems,
+        replaced,
+    }
+}
+
+/// The personal-file notes of `combined` as warnings: a rule that does not
+/// compile is left out, a replaced rule is named.
+fn user_warnings(combined: &Combined) -> Vec<Diagnostic> {
+    let skipped = combined
+        .user_problems
+        .iter()
+        .map(|d| Diagnostic::warning(None, format!("{} (personal file: left out)", d.headline())));
+    let replaced = combined.replaced.iter().map(|(id, message)| Diagnostic::warning(Some(id), message.clone()));
+    skipped.chain(replaced).collect()
+}
+
+/// One problem as the hooks tell it: `file:line: message`.
+fn skipped_line(d: &skill_types::Diagnostic) -> String {
+    format!("{}:{}: {}", d.file, d.line, d.message)
+}
+
+/// The replaced personal rules of `combined`, one `<id>: <message>` line each.
+fn replaced_lines(combined: &Combined) -> Vec<String> {
+    combined.replaced.iter().map(|(id, message)| format!("{id}: {message}")).collect()
 }
 
 /// Fills `from.line` of block rules that carry their own `from` (a `kind:`
 /// block with `from:`); every other block rule already has its block line.
-fn fill_block_quote_lines(plan: &mut Plan, origins: &Origins, read_source: &dyn Fn(&str) -> Option<String>) {
-    let mut cache: BTreeMap<String, Option<String>> = BTreeMap::new();
+/// A personal rule's source is read with `read_user`, never under the
+/// repository.
+fn fill_block_quote_lines(
+    plan: &mut Plan,
+    origins: &Origins,
+    read_source: &dyn Fn(&str) -> Option<String>,
+    read_user: &dyn Fn(&str) -> Option<String>,
+) {
+    let mut cache: BTreeMap<(bool, String), Option<String>> = BTreeMap::new();
     for rule in &mut plan.rules {
-        if rule.from.line.is_some() || !matches!(origins.get(&rule.id), Some(RuleOrigin::Block { .. })) {
+        if rule.from.line.is_some() {
             continue;
         }
-        let text = cache.entry(rule.from.source.clone()).or_insert_with(|| read_source(&rule.from.source));
+        let user = match origins.get(&rule.id) {
+            Some(RuleOrigin::Block { .. }) => false,
+            Some(RuleOrigin::User { .. }) => true,
+            _ => continue,
+        };
+        let text = cache
+            .entry((user, rule.from.source.clone()))
+            .or_insert_with(|| if user { read_user(&rule.from.source) } else { read_source(&rule.from.source) });
         if let Some(at) = text.as_ref().and_then(|t| t.find(&rule.from.quote).map(|at| (t, at))).map(|(t, at)| t[..at].matches('\n').count() + 1) {
             rule.from.line = u32::try_from(at).ok();
         }
     }
 }
 
-/// The strict policy (CLI, CI): any problem is an error.
+/// The strict policy (CLI, CI): any problem in the repository's files is an
+/// error. A problem in a personal file is a warning and leaves that rule out.
 fn strict(
     checks_bytes: Option<&[u8]>,
     set: &SkillSet,
     hashes: &BTreeMap<String, String>,
+    user: &UserSet,
     read_source: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Option<Loaded>> {
-    if checks_bytes.is_none() && rule_block_count(set) == 0 {
+    if checks_bytes.is_none() && rule_block_count(set) == 0 && rule_block_count(&user.set) == 0 {
         return Ok(None);
     }
     let (sidecar, warnings) = match checks_bytes {
@@ -242,13 +357,24 @@ fn strict(
         }
         None => (None, Vec::new()),
     };
-    let mut combined = combine(sidecar, set, hashes);
+    let mut warnings = warnings;
+    let mut combined = combine(sidecar, set, hashes, user);
     if !combined.problems.is_empty() {
         let list: Vec<String> = combined.problems.iter().map(|d| d.headline()).collect();
         bail!("{}", list.join("; "));
     }
-    fill_block_quote_lines(&mut combined.plan, &combined.origins, read_source);
-    Ok(Some(Loaded { plan: combined.plan, warnings, origins: combined.origins, scenarios: combined.scenarios }))
+    warnings.extend(user_warnings(&combined));
+    fill_block_quote_lines(&mut combined.plan, &combined.origins, read_source, &user_guidance::read);
+    let replaced = replaced_lines(&combined);
+    let skipped = combined.user_problems.iter().map(skipped_line).collect();
+    Ok(Some(Loaded {
+        plan: combined.plan,
+        warnings,
+        origins: combined.origins,
+        scenarios: combined.scenarios,
+        replaced,
+        skipped,
+    }))
 }
 
 /// The lenient policy (hooks): a rule that does not validate is skipped
@@ -257,9 +383,10 @@ fn lenient(
     checks_bytes: Option<&[u8]>,
     set: &SkillSet,
     hashes: &BTreeMap<String, String>,
+    user: &UserSet,
     read_source: &dyn Fn(&str) -> Option<String>,
 ) -> CachedPlan {
-    if checks_bytes.is_none() && rule_block_count(set) == 0 {
+    if checks_bytes.is_none() && rule_block_count(set) == 0 && rule_block_count(&user.set) == 0 {
         return CachedPlan::Missing;
     }
     let mut skipped: Vec<String> = Vec::new();
@@ -276,17 +403,31 @@ fn lenient(
             }
         },
     };
-    let Combined { mut plan, origins, problems, .. } = combine(sidecar, set, hashes);
+    let combined = combine(sidecar, set, hashes, user);
+    let replaced = replaced_lines(&combined);
+    let Combined { mut plan, origins, problems, user_problems, .. } = combined;
     // A scenario is not the hooks' business: only rule problems are told.
     skipped.extend(
-        problems.iter().filter(|d| !in_scenario_block(set, d)).map(|d| format!("{}:{}: {}", d.file, d.line, d.message)),
+        problems
+            .iter()
+            .filter(|d| !in_scenario_block(set, d))
+            .chain(&user_problems)
+            .map(skipped_line),
     );
+    let is_user = |id: &str| origins.get(id).is_some_and(RuleOrigin::is_user);
     // Only rules that can speak need `from.line`; each source is read once.
+    // A personal rule's source is never read under the repository.
     let speaking: BTreeSet<String> = plan
         .rules
         .iter()
-        .filter(|r| r.level != Level::Shadow && r.from.line.is_none())
+        .filter(|r| r.level != Level::Shadow && r.from.line.is_none() && !is_user(&r.id))
         .map(|r| r.from.source.clone())
+        .collect();
+    let user_unlined: BTreeSet<String> = plan
+        .rules
+        .iter()
+        .filter(|r| r.level != Level::Shadow && r.from.line.is_none() && is_user(&r.id))
+        .map(|r| r.id.clone())
         .collect();
     if !speaking.is_empty() {
         let cache: RefCell<BTreeMap<String, Option<String>>> = RefCell::new(BTreeMap::new());
@@ -303,10 +444,16 @@ fn lenient(
         for rule in &mut plan.rules {
             if let Some(line) = block_lines.get(&rule.id) {
                 rule.from.line = Some(*line);
+            } else if user_unlined.contains(&rule.id) {
+                // A same-named repository source was read for it: drop that.
+                rule.from.line = None;
             }
         }
     }
-    CachedPlan::Ready { plan, skipped, origins }
+    if !user_unlined.is_empty() {
+        fill_block_quote_lines(&mut plan, &origins, &|_| None, &user_guidance::read);
+    }
+    CachedPlan::Ready { plan, skipped, origins, replaced }
 }
 
 // ---------------------------------------------------------------------------
@@ -317,19 +464,56 @@ fn lenient(
 /// each file is read), the checks file, the guidance files.
 struct Gathered {
     inputs: RefCell<BTreeMap<String, InputStamp>>,
+    /// The opt-in list and each file it names (`~/...` or absolute),
+    /// stamped before they are read. Kept apart from `inputs`, which are
+    /// repo-relative.
+    user_inputs: BTreeMap<String, InputStamp>,
+    /// Where the opt-in list was looked for (`UserGuidance::list`).
+    user_list: Option<PathBuf>,
+    /// The home directory `~/` entries resolve against (`UserGuidance::home`).
+    user_home: Option<PathBuf>,
     checks: Option<Vec<u8>>,
     set: SkillSet,
     /// Path -> SHA-256 of each guidance file read.
     hashes: BTreeMap<String, String>,
+    user: UserSet,
 }
 
 fn gather(root: &Path) -> Result<Gathered> {
+    gather_with(root, &machine_user_guidance())
+}
+
+/// The opt-in list of this machine. Unit tests never read the developer's
+/// own list: they pass theirs to `gather_with`.
+fn machine_user_guidance() -> UserGuidance {
+    if cfg!(test) {
+        UserGuidance::default()
+    } else {
+        user_guidance::load()
+    }
+}
+
+/// `gather` with the opt-in user-wide guidance files `user`. They are
+/// compiled as a set of their own, never mixed with what discovery found.
+fn gather_with(root: &Path, user: &UserGuidance) -> Result<Gathered> {
     // 1-pass race-safe stamping: checks.yaml is stamped before read_checks,
     // each watched directory is stamped before read_dir, and each discovered
     // file is stamped before load_skill_set reads its contents.
     let checks_stamp = stamp(root, paths::CHECKS_FILE);
     let (found, mut inputs) = skills::discover_with_stamps(root)?;
     inputs.insert(paths::CHECKS_FILE.to_owned(), checks_stamp);
+    // The opt-in list and every file it names, existing or not.
+    // The list itself was stamped before it was read (`load_from`).
+    let user_inputs: BTreeMap<String, InputStamp> = user
+        .inputs()
+        .map(|source| {
+            let stamp = match (&user.config_stamp, user.config.as_deref()) {
+                (Some(stamp), Some(config)) if config == source => stamp.clone(),
+                _ => user_guidance::stamp(source),
+            };
+            (source.to_owned(), stamp)
+        })
+        .collect();
     let checks = read_checks(root)?;
     let hashes: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
     let set = skills::load_skill_set(&found.files, &|rel| {
@@ -337,7 +521,22 @@ fn gather(root: &Path) -> Result<Gathered> {
         hashes.borrow_mut().insert(rel.to_owned(), sha_hex(text.as_bytes()));
         Some(text)
     });
-    Ok(Gathered { inputs: RefCell::new(inputs), checks, set, hashes: hashes.into_inner() })
+    let user_hashes: RefCell<BTreeMap<String, String>> = RefCell::new(BTreeMap::new());
+    let user_set = skills::load_skill_set(&user.files, &|source| {
+        let text = user_guidance::read(source)?;
+        user_hashes.borrow_mut().insert(source.to_owned(), sha_hex(text.as_bytes()));
+        Some(text)
+    });
+    Ok(Gathered {
+        inputs: RefCell::new(inputs),
+        user_inputs,
+        user_list: user.list.clone(),
+        user_home: user.home.clone(),
+        checks,
+        set,
+        hashes: hashes.into_inner(),
+        user: UserSet { set: user_set, hashes: user_hashes.into_inner() },
+    })
 }
 
 /// Strips `Rule::tests` fixtures (`Fixtures::None`) from a cached plan so
@@ -362,8 +561,17 @@ impl Gathered {
         if let CachedPlan::Ready { ref mut plan, .. } = result {
             strip_fixtures(plan);
         }
-        let inputs = self.inputs.into_inner().into_iter().map(|(path, stamp)| CacheInput { path, stamp }).collect();
-        PlanCache { v: PLAN_CACHE_VERSION, binary: binary_id().to_owned(), inputs, result }
+        let repo = self.inputs.into_inner().into_iter().map(|(path, stamp)| CacheInput { path, user: false, stamp });
+        let user = self.user_inputs.into_iter().map(|(path, stamp)| CacheInput { path, user: true, stamp });
+        let inputs = repo.chain(user).collect();
+        PlanCache {
+            v: PLAN_CACHE_VERSION,
+            binary: binary_id().to_owned(),
+            user_list: self.user_list,
+            user_home: self.user_home,
+            inputs,
+            result,
+        }
     }
 }
 
@@ -379,11 +587,20 @@ impl Gathered {
 /// a state directory, so the next hook call does not have to compile.
 pub fn load_plan(root: &Path) -> Result<Option<Loaded>> {
     let gathered = gather(root)?;
-    let loaded = strict(gathered.checks.as_deref(), &gathered.set, &gathered.hashes, &|rel| gathered.read_source(root, rel))?;
+    let loaded = strict(gathered.checks.as_deref(), &gathered.set, &gathered.hashes, &gathered.user, &|rel| {
+        gathered.read_source(root, rel)
+    })?;
     let state_dir = paths::state_dir(root);
     if state_dir.is_dir() {
         let result = match &loaded {
-            Some(l) => CachedPlan::Ready { plan: l.plan.clone(), skipped: Vec::new(), origins: l.origins.clone() },
+            Some(l) => CachedPlan::Ready {
+                plan: l.plan.clone(),
+                // The personal rules left out: a hook served from this
+                // cache still has to say so.
+                skipped: l.skipped.clone(),
+                origins: l.origins.clone(),
+                replaced: l.replaced.clone(),
+            },
             None => CachedPlan::Missing,
         };
         // Best effort: a cache that cannot be written is rebuilt by a hook.
@@ -410,8 +627,9 @@ pub enum SessionPlan {
     /// never counts toward the circuit breaker.
     Invalid(String),
     /// The usable rules, plus one `<id or file:line>: problem` line per
-    /// rule that did not validate and was left out.
-    Ready { plan: Plan, skipped: Vec<String> },
+    /// rule that did not validate and was left out, and one line per
+    /// personal rule that a repository rule replaced (`Loaded::replaced`).
+    Ready { plan: Plan, skipped: Vec<String>, replaced: Vec<String> },
 }
 
 /// The lenient loader of the hooks. HOT PATH: PreToolUse p50 <= 5 ms.
@@ -442,10 +660,10 @@ pub fn load_session_plan(root: &Path, state_dir: &Path) -> Result<SessionPlan> {
             cache
         }
     };
-    let (plan, skipped) = match cached.result {
+    let (plan, skipped, replaced) = match cached.result {
         CachedPlan::Missing => return Ok(SessionPlan::Missing),
         CachedPlan::Invalid { why } => return Ok(SessionPlan::Invalid(why)),
-        CachedPlan::Ready { plan, skipped, .. } => (plan, skipped),
+        CachedPlan::Ready { plan, skipped, replaced, .. } => (plan, skipped, replaced),
     };
     let overrides = state::load_overrides(state_dir);
     let mut plan = plan.with_overrides(&overrides.wrong);
@@ -454,7 +672,7 @@ pub fn load_session_plan(root: &Path, state_dir: &Path) -> Result<SessionPlan> {
     if let Some(level) = overrides.force_level {
         plan = plan.with_forced_level(level);
     }
-    Ok(SessionPlan::Ready { plan, skipped })
+    Ok(SessionPlan::Ready { plan, skipped, replaced })
 }
 
 /// Parses rules from bytes read elsewhere (the base commit in CI), filling
@@ -465,7 +683,7 @@ pub fn plan_from_bytes(bytes: &[u8], read_source: &dyn Fn(&str) -> Option<String
     let mut warnings = parsed.warnings;
     warnings.extend(checks::verify_quotes(&mut plan, read_source));
     let origins = sidecar_origins(&plan);
-    Ok(Loaded { plan, warnings, origins, scenarios: Vec::new() })
+    Ok(Loaded { plan, warnings, origins, scenarios: Vec::new(), replaced: Vec::new(), skipped: Vec::new() })
 }
 
 /// The plan as of commit `rev`, for `ratchet check --ci`: `checks.yaml` at
@@ -504,14 +722,16 @@ pub fn load_plan_at(
     if let Some(e) = failed.into_inner() {
         return Err(e.context(format!("reading the guidance files of {rev}")));
     }
-    strict(checks_bytes.as_deref(), &set, &hashes.into_inner(), read_source)
+    // CI: the repository's files at that commit, never a machine's own.
+    strict(checks_bytes.as_deref(), &set, &hashes.into_inner(), &UserSet::default(), read_source)
 }
 
 /// Sets the level of rule `id` in the file that defines it and returns
-/// that file's repo-relative path (for the message of `promote` /
-/// `demote`). A checks.yaml rule is edited with `checks::set_level`; a
-/// block rule with `ratchet_syntax::skill::set_block_level` at its
-/// `RuleOrigin::Block` line. `reason` is recorded next to the level
+/// that file's path (for the message of `promote` / `demote`):
+/// repo-relative, or `~/...` / absolute for a personal rule. A checks.yaml
+/// rule is edited with `checks::set_level`; a block rule with
+/// `ratchet_syntax::skill::set_block_level` at its `RuleOrigin::Block` or
+/// `RuleOrigin::User` line. `reason` is recorded next to the level
 /// (`reason:`), which is what lets the no-weaken check pass. The file is
 /// replaced atomically; nothing else in it changes.
 pub fn set_rule_level(root: &Path, id: &str, level: Level, reason: Option<&str>) -> Result<String> {
@@ -523,9 +743,20 @@ pub fn set_rule_level(root: &Path, id: &str, level: Level, reason: Option<&str>)
         Err(e) if !paths::checks_path(root).exists() => return Err(e),
         Err(_) => None,
     };
-    match origin {
-        Some(RuleOrigin::Block { file, line }) => {
-            let path = root.join(&file);
+    let block = match &origin {
+        Some(RuleOrigin::Block { file, line }) => Some((root.join(file), file.clone(), *line)),
+        // A personal rule is edited in its personal file, never under `root`.
+        // A personal file is often a symlink into a dotfiles repository:
+        // the file it points at is edited, the link stays.
+        Some(RuleOrigin::User { file, line }) => {
+            let path = user_guidance::resolve(file).ok_or_else(|| anyhow!("cannot find {file}"))?;
+            let path = std::fs::canonicalize(&path).with_context(|| format!("cannot read {}", path.display()))?;
+            Some((path, file.clone(), *line))
+        }
+        Some(RuleOrigin::Sidecar) | None => None,
+    };
+    match block {
+        Some((path, file, line)) => {
             let text = std::fs::read_to_string(&path).with_context(|| format!("cannot read {}", path.display()))?;
             let updated =
                 ratchet_syntax::skill::set_block_level(&text, line, level, reason).map_err(|d| anyhow!("{d} ({file}:{line})"))?;
@@ -534,7 +765,7 @@ pub fn set_rule_level(root: &Path, id: &str, level: Level, reason: Option<&str>)
             }
             Ok(file)
         }
-        Some(RuleOrigin::Sidecar) | None => {
+        None => {
             let path = paths::checks_path(root);
             if origin.is_none() && !path.exists() {
                 bail!("no check named `{id}`");
@@ -555,7 +786,7 @@ pub fn set_rule_level(root: &Path, id: &str, level: Level, reason: Option<&str>)
 pub const PLAN_CACHE_FILE: &str = "plan.cache.json";
 /// Bumped whenever `PlanCache` or the meaning of a field changes; a cache
 /// with another number is ignored and rebuilt.
-pub const PLAN_CACHE_VERSION: u32 = 1;
+pub const PLAN_CACHE_VERSION: u32 = 2;
 
 /// What a cached input looked like when the cache was built.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -574,8 +805,13 @@ pub enum InputStamp {
 /// One input of the compiled plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheInput {
-    /// Repo-relative path.
+    /// Repo-relative path; for `user`, the personal path (`~/...` or
+    /// absolute).
     pub path: String,
+    /// The opt-in list or a file it names. Carried as a field, not read
+    /// from the path: a repository may hold a directory named `~`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub user: bool,
     #[serde(flatten)]
     pub stamp: InputStamp,
 }
@@ -589,8 +825,14 @@ pub enum CachedPlan {
     /// checks.yaml cannot be used at all.
     Invalid { why: String },
     /// The usable rules (quote lines already filled) and one line per
-    /// skipped rule or block.
-    Ready { plan: Plan, skipped: Vec<String>, origins: Origins },
+    /// skipped rule or block. `replaced`: `Loaded::replaced`.
+    Ready {
+        plan: Plan,
+        skipped: Vec<String>,
+        origins: Origins,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        replaced: Vec<String>,
+    },
 }
 
 /// `<state_dir>/plan.cache.json`.
@@ -601,9 +843,22 @@ pub struct PlanCache {
     /// Identifies the binary that wrote it (`binary_id`); another binary
     /// rebuilds.
     pub binary: String,
-    /// Sorted by path. Covers: `.ratchet/checks.yaml`; every entry of
+    /// Where the opt-in list was looked for when the cache was built
+    /// (`user_guidance::list_path`). Another location now (`$HOME`,
+    /// `$XDG_CONFIG_HOME` or `$RATCHET_CONFIG_DIR` changed) rebuilds: the
+    /// recorded user inputs then describe a list that no longer applies.
+    #[serde(default)]
+    pub user_list: Option<PathBuf>,
+    /// The home directory the list's `~/` entries were resolved against
+    /// (`user_guidance::home_dir`). Another `$HOME` rebuilds: the same list
+    /// then names other files.
+    #[serde(default)]
+    pub user_home: Option<PathBuf>,
+    /// Repository inputs sorted by path, then the `user` inputs sorted by
+    /// path. Covers: `.ratchet/checks.yaml`; every entry of
     /// `Discovery::{files, dirs, absent, skipped}`; every `from.source`
-    /// that was read for a quote line.
+    /// that was read for a quote line; the opt-in user guidance list and
+    /// each file it names (`user: true`, see `user_guidance`).
     pub inputs: Vec<CacheInput>,
     pub result: CachedPlan,
 }
@@ -655,16 +910,56 @@ fn binary_id() -> &'static str {
 }
 
 /// Reads the cache and returns it when it is usable AND fresh: version and
-/// binary match and every input still has its recorded stamp (one `stat`
-/// each; no file is opened besides the cache). `None` otherwise, including
-/// a missing or corrupt cache file. Never an error: this is the hot path.
+/// binary match, the opt-in list is still looked for where it was and the
+/// home directory is the same (both from the environment, no file read),
+/// and every input still has its recorded stamp (one `stat` each; no file
+/// is opened besides the cache). `None` otherwise, including a missing or
+/// corrupt cache file. Never an error: this is the hot path.
 pub fn read_cache(root: &Path, state_dir: &Path) -> Option<PlanCache> {
+    let (list, home) = machine_user_location();
+    read_cache_with(root, state_dir, list.as_deref(), home.as_deref())
+}
+
+/// Where this machine's opt-in list is looked for and the home directory
+/// its `~/` entries resolve against; `None` in unit tests, as
+/// `machine_user_guidance`.
+fn machine_user_location() -> (Option<PathBuf>, Option<PathBuf>) {
+    if cfg!(test) {
+        (None, None)
+    } else {
+        user_guidance::location().map_or((None, None), |(list, home)| (Some(list), home))
+    }
+}
+
+/// `read_cache` with the current list location `user_list` and home
+/// directory `user_home`.
+fn read_cache_with(
+    root: &Path,
+    state_dir: &Path,
+    user_list: Option<&Path>,
+    user_home: Option<&Path>,
+) -> Option<PlanCache> {
     let bytes = std::fs::read(cache_path(state_dir)).ok()?;
     let cache: PlanCache = serde_json::from_slice(&bytes).ok()?;
-    if cache.v != PLAN_CACHE_VERSION || cache.binary != binary_id() || cache.inputs.is_empty() {
+    if cache.v != PLAN_CACHE_VERSION
+        || cache.binary != binary_id()
+        || cache.inputs.is_empty()
+        || cache.user_list.as_deref() != user_list
+        || cache.user_home.as_deref() != user_home
+    {
         return None;
     }
-    cache.inputs.iter().all(|input| inside_repo(&input.path) && stamp(root, &input.path) == input.stamp).then_some(cache)
+    cache
+        .inputs
+        .iter()
+        .all(|input| {
+            if input.user {
+                user_guidance::stamp(&input.path) == input.stamp
+            } else {
+                inside_repo(&input.path) && stamp(root, &input.path) == input.stamp
+            }
+        })
+        .then_some(cache)
 }
 
 /// Compiles the plan from the working tree with the lenient rules of
@@ -673,7 +968,9 @@ pub fn read_cache(root: &Path, state_dir: &Path) -> Option<PlanCache> {
 /// and the next call rebuilds). Does not write.
 pub fn build_cache(root: &Path) -> Result<PlanCache> {
     let gathered = gather(root)?;
-    let result = lenient(gathered.checks.as_deref(), &gathered.set, &gathered.hashes, &|rel| gathered.read_source(root, rel));
+    let result = lenient(gathered.checks.as_deref(), &gathered.set, &gathered.hashes, &gathered.user, &|rel| {
+        gathered.read_source(root, rel)
+    });
     Ok(gathered.into_cache(result))
 }
 
@@ -713,7 +1010,7 @@ mod tests {
         let bad = "  - id: broken\n    kind: action\n    from: { source: A.md, quote: q }\n    level: shadow\n    match: { program: [yarn] }\n    message: m\n    bogus_key: 1\n";
         write(&root, CHECKS_FILE, &format!("ratchet: 1\nchecks:\n{good}{bad}"));
         match load_session_plan(&root, &root.join("state")).unwrap() {
-            SessionPlan::Ready { plan, skipped } => {
+            SessionPlan::Ready { plan, skipped, .. } => {
                 assert_eq!(plan.rules.len(), 1);
                 assert_eq!(plan.rules[0].id, "pnpm-only");
                 assert_eq!(skipped.len(), 1);
@@ -766,7 +1063,7 @@ mod tests {
 
     fn ready(root: &Path, state_dir: &Path) -> (Plan, Vec<String>) {
         match load_session_plan(root, state_dir).unwrap() {
-            SessionPlan::Ready { plan, skipped } => (plan, skipped),
+            SessionPlan::Ready { plan, skipped, .. } => (plan, skipped),
             other => panic!("{other:?}"),
         }
     }
@@ -902,6 +1199,260 @@ mod tests {
         assert_eq!(ready(&root, &state_dir).0.rules[0].from.line, Some(1));
     }
 
+    // ---- opt-in user-wide guidance ----------------------------------------
+
+    const NO_PNPM: &str = "# Personal
+
+## bun-not-pnpm
+Use Bun, never pnpm.
+
+```rule
+when: run
+level: enforce
+deny: pnpm *
+say: Use bun.
+ok: bun add ms
+bad: pnpm add ms
+```
+";
+    const OTHER_PNPM: &str = "# Personal
+
+## pnpm-only
+Never use yarn.
+
+```rule
+when: run
+deny: yarn *
+ok: npm i
+bad: yarn add ms
+```
+";
+
+    /// An opt-in list at `home/.config/ratchet/user-guidance` naming `files`
+    /// (absolute paths, so the test does not depend on `$HOME`).
+    fn user_list(home: &Path, files: &[&Path]) -> UserGuidance {
+        let lines: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
+        write(home, ".config/ratchet/user-guidance", &format!("# mine
+{}
+", lines.join("
+")));
+        user_guidance::load_from(&home.join(".config/ratchet/user-guidance"), None)
+    }
+
+    fn strict_with(root: &Path, user: &UserGuidance) -> Result<Option<Loaded>> {
+        let g = gather_with(root, user)?;
+        strict(g.checks.as_deref(), &g.set, &g.hashes, &g.user, &|rel| g.read_source(root, rel))
+    }
+
+    fn cache_with(root: &Path, user: &UserGuidance) -> PlanCache {
+        let g = gather_with(root, user).unwrap();
+        let result = lenient(g.checks.as_deref(), &g.set, &g.hashes, &g.user, &|rel| g.read_source(root, rel));
+        g.into_cache(result)
+    }
+
+    #[test]
+    fn user_guidance_rules_load_after_the_repository_rules() {
+        let root = temp_dir("plan-user-rules");
+        let home = temp_dir("plan-user-rules-home");
+        write(&root, "CLAUDE.md", PNPM);
+        let agents = home.join(".agents/AGENTS.md");
+        write(&home, ".agents/AGENTS.md", NO_PNPM);
+        let user = user_list(&home, &[&agents]);
+        let agents_source = agents.to_string_lossy().into_owned();
+
+        let loaded = strict_with(&root, &user).unwrap().unwrap();
+        assert_eq!(ids(&loaded.plan), ["pnpm-only", "bun-not-pnpm"], "repository rules first");
+        assert_eq!(loaded.origins.get("bun-not-pnpm"), Some(&RuleOrigin::User { file: agents_source.clone(), line: 6 }));
+        assert_eq!(loaded.origins.get("pnpm-only"), Some(&RuleOrigin::Block { file: "CLAUDE.md".into(), line: 6 }));
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        let bun = loaded.plan.rule("bun-not-pnpm").unwrap();
+        assert_eq!((bun.from.source.as_str(), bun.from.line), (agents_source.as_str(), Some(6)));
+
+        // Not opted in: the same file is ignored.
+        let plain = strict_with(&root, &UserGuidance::default()).unwrap().unwrap();
+        assert_eq!(ids(&plain.plan), ["pnpm-only"]);
+        assert_ne!(plain.plan.source_hash, loaded.plan.source_hash, "the user file is part of the hash");
+
+        // A repository with no rules of its own still gets the personal ones.
+        let empty = temp_dir("plan-user-rules-empty");
+        assert_eq!(ids(&strict_with(&empty, &user).unwrap().unwrap().plan), ["bun-not-pnpm"]);
+        assert!(strict_with(&empty, &UserGuidance::default()).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_repository_rule_replaces_a_user_rule_with_the_same_id_and_says_so() {
+        let root = temp_dir("plan-user-dup");
+        let home = temp_dir("plan-user-dup-home");
+        write(&root, "CLAUDE.md", PNPM);
+        let mine = home.join("rules.md");
+        write(&home, "rules.md", OTHER_PNPM);
+        let user = user_list(&home, &[&mine]);
+        let mine_source = mine.to_string_lossy().into_owned();
+        let loaded = strict_with(&root, &user).expect("no E002 for a replaced user rule").unwrap();
+        assert_eq!(ids(&loaded.plan), ["pnpm-only"]);
+        assert_eq!(loaded.origins.get("pnpm-only"), Some(&RuleOrigin::Block { file: "CLAUDE.md".into(), line: 6 }));
+        // Never silent: the replaced personal rule is a warning.
+        let notes: Vec<String> = loaded.warnings.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            notes,
+            [format!("pnpm-only: the personal rule at {mine_source}:6 is replaced by the repository rule at CLAUDE.md:6")]
+        );
+
+        // Two user files defining the same id: the first wins, the second is
+        // a warning (a personal file never breaks the CLI).
+        let again = home.join("again.md");
+        write(&home, "again.md", NO_PNPM);
+        write(&home, "rules.md", NO_PNPM);
+        let user = user_list(&home, &[&mine, &again]);
+        let loaded = strict_with(&root, &user).expect("a personal duplicate is not fatal").unwrap();
+        assert_eq!(ids(&loaded.plan), ["pnpm-only", "bun-not-pnpm"]);
+        assert_eq!(loaded.origins.get("bun-not-pnpm"), Some(&RuleOrigin::User { file: mine_source, line: 6 }));
+        let notes: Vec<String> = loaded.warnings.iter().map(ToString::to_string).collect();
+        assert!(notes.len() == 1 && notes[0].contains("E002") && notes[0].contains("personal file: left out"), "{notes:?}");
+    }
+
+    #[test]
+    fn a_broken_personal_rule_is_a_warning_and_the_rest_load() {
+        let root = temp_dir("plan-user-typo");
+        let home = temp_dir("plan-user-typo-home");
+        write(&root, "CLAUDE.md", PNPM);
+        let mine = home.join("rules.md");
+        let broken = NO_PNPM.replace("say: Use bun.", "sya: Use bun.");
+        write(&home, "rules.md", &format!("{broken}\n## no-yarn\nNo yarn.\n\n```rule\nwhen: run\ndeny: yarn *\nok: bun add ms\nbad: yarn add ms\n```\n"));
+        let user = user_list(&home, &[&mine]);
+
+        let loaded = strict_with(&root, &user).expect("a personal typo is not fatal").unwrap();
+        assert_eq!(ids(&loaded.plan), ["pnpm-only", "no-yarn"]);
+        assert_eq!(loaded.warnings.len(), 1, "{:?}", loaded.warnings);
+        assert!(loaded.warnings[0].to_string().contains("personal file: left out"), "{}", loaded.warnings[0]);
+
+        let CachedPlan::Ready { plan, skipped, .. } = cache_with(&root, &user).result else { panic!() };
+        assert_eq!(ids(&plan), ["pnpm-only", "no-yarn"]);
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+
+        // The same typo in a repository file is still an error.
+        write(&root, "CLAUDE.md", &broken);
+        assert!(strict_with(&root, &UserGuidance::default()).is_err());
+    }
+
+    #[test]
+    fn a_directory_named_tilde_in_the_repository_is_a_repository_directory() {
+        let root = temp_dir("plan-tilde");
+        let home = temp_dir("plan-tilde-home");
+        write(&root, "~/AGENTS.md", NO_PNPM);
+        // No opt-in list, so nothing personal loads: the file under the
+        // repository's `~` directory is found by discovery alone.
+        let loaded = strict_with(&root, &UserGuidance::default()).unwrap().expect("the repository file loads");
+        assert_eq!(ids(&loaded.plan), ["bun-not-pnpm"]);
+        assert_eq!(loaded.origins.get("bun-not-pnpm"), Some(&RuleOrigin::Block { file: "~/AGENTS.md".into(), line: 6 }));
+
+        // Its cache input is a repository input, stamped under the root.
+        let state_dir = root.join("state");
+        write_cache(&state_dir, &cache_with(&root, &UserGuidance::default())).unwrap();
+        let cache = read_cache(&root, &state_dir).expect("fresh");
+        assert!(cache.inputs.iter().any(|i| i.path == "~/AGENTS.md" && !i.user && matches!(i.stamp, InputStamp::File { .. })));
+        write(&root, "~/AGENTS.md", &NO_PNPM.replace("pnpm *", "pnpm *, yarn *"));
+        assert!(read_cache(&root, &state_dir).is_none(), "editing the repository file invalidates the cache");
+
+        // A level edit touches the repository file, never one under $HOME.
+        let before = std::fs::read_to_string(root.join("~/AGENTS.md")).unwrap();
+        assert_eq!(set_rule_level(&root, "bun-not-pnpm", Level::Shadow, Some("x")).unwrap(), "~/AGENTS.md");
+        assert_ne!(std::fs::read_to_string(root.join("~/AGENTS.md")).unwrap(), before, "the repository file was edited");
+
+        // Opted in to a personal file: both load, each with its own origin.
+        let mine = home.join("rules.md");
+        write(&home, "rules.md", OTHER_PNPM);
+        let user = user_list(&home, &[&mine]);
+        let loaded = strict_with(&root, &user).unwrap().unwrap();
+        assert_eq!(ids(&loaded.plan), ["bun-not-pnpm", "pnpm-only"]);
+        assert!(!loaded.origins["bun-not-pnpm"].is_user());
+        assert!(loaded.origins["pnpm-only"].is_user());
+    }
+
+    #[test]
+    fn a_repository_scenario_cannot_target_a_personal_rule() {
+        let root = temp_dir("plan-user-scenario");
+        let home = temp_dir("plan-user-scenario-home");
+        write(&root, "CLAUDE.md", "# h\n\n```scenario\nrule: bun-not-pnpm\ntask: Add ms.\n```\n");
+        let mine = home.join("rules.md");
+        write(&home, "rules.md", NO_PNPM);
+        let user = user_list(&home, &[&mine]);
+        let err = strict_with(&root, &user).unwrap_err().to_string();
+        assert!(err.contains("bun-not-pnpm"), "{err}");
+    }
+
+    #[test]
+    fn the_cache_watches_the_opt_in_list_and_the_user_files() {
+        let root = temp_dir("plan-user-cache");
+        let home = temp_dir("plan-user-cache-home");
+        let state_dir = root.join("state");
+        write(&root, "CLAUDE.md", PNPM);
+        let agents = home.join(".agents/AGENTS.md");
+        // Listed before it exists: its appearing must be seen.
+        let user = user_list(&home, &[&agents]);
+        write_cache(&state_dir, &cache_with(&root, &user)).unwrap();
+        let cache = read_cache_with(&root, &state_dir, user.list.as_deref(), user.home.as_deref()).expect("fresh");
+        let list_source = home.join(".config/ratchet/user-guidance").to_string_lossy().into_owned();
+        let agents_source = agents.to_string_lossy().into_owned();
+        assert!(cache.inputs.iter().any(|i| i.path == list_source && i.user && matches!(i.stamp, InputStamp::File { .. })));
+        assert!(cache.inputs.iter().any(|i| i.path == agents_source && i.user && i.stamp == InputStamp::Absent));
+
+        write(&home, ".agents/AGENTS.md", NO_PNPM);
+        assert!(read_cache_with(&root, &state_dir, user.list.as_deref(), user.home.as_deref()).is_none(), "a listed file appearing invalidates the cache");
+        write_cache(&state_dir, &cache_with(&root, &user)).unwrap();
+        let cache = read_cache_with(&root, &state_dir, user.list.as_deref(), user.home.as_deref()).expect("fresh");
+        let CachedPlan::Ready { plan, .. } = &cache.result else { panic!("{:?}", cache.result) };
+        assert_eq!(ids(plan), ["pnpm-only", "bun-not-pnpm"]);
+
+        write(&home, ".agents/AGENTS.md", &NO_PNPM.replace("deny: pnpm *", "deny: pnpm *, npm *"));
+        assert!(read_cache_with(&root, &state_dir, user.list.as_deref(), user.home.as_deref()).is_none(), "an edited user file invalidates the cache");
+
+        // Editing the opt-in list invalidates it too.
+        write_cache(&state_dir, &cache_with(&root, &user)).unwrap();
+        assert!(read_cache_with(&root, &state_dir, user.list.as_deref(), user.home.as_deref()).is_some());
+        write(&home, ".config/ratchet/user-guidance", "# nothing any more
+");
+        assert!(read_cache_with(&root, &state_dir, user.list.as_deref(), user.home.as_deref()).is_none(), "an edited opt-in list invalidates the cache");
+    }
+
+    #[test]
+    fn the_cache_is_stale_when_the_opt_in_list_moves() {
+        let root = temp_dir("plan-user-moved");
+        let home = temp_dir("plan-user-moved-home");
+        let state_dir = root.join("state");
+        write(&root, "CLAUDE.md", PNPM);
+        write(&home, ".agents/AGENTS.md", NO_PNPM);
+        let user = user_list(&home, &[&home.join(".agents/AGENTS.md")]);
+        let list = home.join(".config/ratchet/user-guidance");
+        write_cache(&state_dir, &cache_with(&root, &user)).unwrap();
+        assert!(read_cache(&root, &state_dir).is_none(), "built with a list, read where unit tests have none");
+        assert!(read_cache_with(&root, &state_dir, Some(&list), None).is_some(), "the same location is fresh");
+        // `$XDG_CONFIG_HOME` or `$RATCHET_CONFIG_DIR` now points elsewhere:
+        // no stamp changed, yet the recorded list no longer applies.
+        let elsewhere = home.join("xdg/ratchet/user-guidance");
+        assert!(read_cache_with(&root, &state_dir, Some(&elsewhere), None).is_none(), "another list location rebuilds");
+        assert!(read_cache_with(&root, &state_dir, None, None).is_none(), "no config directory any more rebuilds");
+
+        // Built without a list (no config directory), read with one.
+        write_cache(&state_dir, &cache_with(&root, &UserGuidance::default())).unwrap();
+        assert!(read_cache_with(&root, &state_dir, None, None).is_some());
+        assert!(read_cache_with(&root, &state_dir, Some(&list), None).is_none());
+
+        // Same list location (`$RATCHET_CONFIG_DIR` fixed), another `$HOME`:
+        // the list's `~/` entries now name other files.
+        write(&home, ".config/ratchet/user-guidance", "~/.agents/AGENTS.md\n");
+        // `~/` sources are stamped through the process's own `$HOME`, which is
+        // not this test's `home`: drop the stamp taken at the list's real path
+        // so both sides of the comparison resolve the same way.
+        let with_home = UserGuidance { config_stamp: None, ..user_guidance::load_from(&list, Some(&home)) };
+        assert_eq!(with_home.files, vec!["~/.agents/AGENTS.md".to_owned()]);
+        write_cache(&state_dir, &cache_with(&root, &with_home)).unwrap();
+        assert!(read_cache_with(&root, &state_dir, Some(&list), Some(&home)).is_some(), "the same home is fresh");
+        let other_home = temp_dir("plan-user-moved-other-home");
+        assert!(read_cache_with(&root, &state_dir, Some(&list), Some(&other_home)).is_none(), "another home rebuilds");
+        assert!(read_cache_with(&root, &state_dir, Some(&list), None).is_none(), "no home any more rebuilds");
+    }
+
     // ---- the plan cache ---------------------------------------------------
 
     #[test]
@@ -1010,7 +1561,7 @@ mod tests {
         write_cache(&state_dir, &PlanCache { inputs: Vec::new(), ..good.clone() }).unwrap();
         rebuilt("no inputs");
         let mut outside = good.clone();
-        outside.inputs.push(CacheInput { path: "../x".into(), stamp: InputStamp::Absent });
+        outside.inputs.push(CacheInput { path: "../x".into(), user: false, stamp: InputStamp::Absent });
         write_cache(&state_dir, &outside).unwrap();
         rebuilt("an input outside the repo");
         // A repository without rules gets no state directory.
@@ -1053,7 +1604,7 @@ mod tests {
         std::fs::create_dir_all(&state_dir).unwrap();
         let loaded = load_plan(&root).unwrap().unwrap();
         let cache = read_cache(&root, &state_dir).expect("fresh after a CLI load");
-        let CachedPlan::Ready { plan, skipped, origins } = cache.result else { panic!() };
+        let CachedPlan::Ready { plan, skipped, origins, .. } = cache.result else { panic!() };
         let mut expected = loaded.plan.clone();
         strip_fixtures(&mut expected);
         assert_eq!(plan, expected);

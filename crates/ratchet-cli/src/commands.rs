@@ -1495,15 +1495,26 @@ fn init(opts: InitOptions<'_>) -> Result<i32> {
     let checks_file = paths::checks_path(&root);
 
     // Second machine, repo already configured: skip proposals unless `--merge`.
-    let configured = if checks_file.exists() { Some(load(&root)?) } else { plan_io::load_plan(&root)? };
+    // Personal rules (opt-in user-wide files) are not the repository's: they
+    // neither make it configured nor hold back a proposal with the same id
+    // (the repository rule wins over the personal one).
+    let loaded = if checks_file.exists() { Some(load(&root)?) } else { plan_io::load_plan(&root)? };
+    let repo_ids: BTreeSet<String> = loaded
+        .as_ref()
+        .map(|l| {
+            l.plan.rules.iter().filter(|r| !l.origins.get(&r.id).is_some_and(|o| o.is_user())).map(|r| r.id.clone()).collect()
+        })
+        .unwrap_or_default();
+    let (configured, personal_only) =
+        if checks_file.exists() || !repo_ids.is_empty() { (loaded, None) } else { (None, loaded) };
     if let Some(loaded) = configured.as_ref().filter(|_| !opts.merge) {
         let found = if checks_file.exists() {
             paths::CHECKS_FILE.to_string()
         } else {
-            let files: BTreeSet<&str> = loaded.origins.values().map(|o| o.file()).collect();
+            let files: BTreeSet<&str> = loaded.origins.values().filter(|o| !o.is_user()).map(|o| o.file()).collect();
             format!("rule blocks in {}", files.into_iter().collect::<Vec<_>>().join(", "))
         };
-        outln!("Found {} ({}); proposals skipped.", found, plural(loaded.plan.rules.len(), "check", "checks"));
+        outln!("Found {} ({}); proposals skipped.", found, plural(repo_ids.len(), "check", "checks"));
         if opts.dry_run {
             outln!("Dry run: no files written.");
             return Ok(0);
@@ -1521,10 +1532,7 @@ fn init(opts: InitOptions<'_>) -> Result<i32> {
         return Ok(0);
     }
 
-    let existing_ids: BTreeSet<String> = configured
-        .as_ref()
-        .map(|l| l.plan.rules.iter().map(|r| r.id.clone()).collect())
-        .unwrap_or_default();
+    let existing_ids = repo_ids;
 
     let files = detect::find_guidance(&root);
     let mut sentences = Vec::new();
@@ -1634,6 +1642,11 @@ fn init(opts: InitOptions<'_>) -> Result<i32> {
     out!("{}", make_screen(&selected, inline, starting_level));
     if kept.is_empty() {
         outln!(" Nothing written. Add normative sentences (\"Never run npm\") to a guidance file, or write {} by hand.", paths::CHECKS_FILE);
+        // Nothing of the repository's own, but the personal rules still need their hooks.
+        if let Some(loaded) = personal_only.as_ref().filter(|_| !opts.dry_run && !opts.no_hooks) {
+            outln!("Harnesses: {}", det.describe());
+            sync_now(&root, &loaded.plan, &det.targets(), opts.bin, false)?;
+        }
         return Ok(0);
     }
 
@@ -1774,10 +1787,15 @@ fn setup(opts: SetupOptions<'_>) -> Result<i32> {
     let det = resolve_targets(&root, opts.harness)?;
     let checks_file = paths::checks_path(&root);
     let configured = if checks_file.exists() { Some(load(&root)?) } else { plan_io::load_plan(&root)? };
+    // As in `init`: personal rules neither make the repository configured nor
+    // hold back a proposal with the same id (the repository rule wins).
     let existing_ids: BTreeSet<String> = configured
         .as_ref()
-        .map(|l| l.plan.rules.iter().map(|r| r.id.clone()).collect())
+        .map(|l| {
+            l.plan.rules.iter().filter(|r| !l.origins.get(&r.id).is_some_and(|o| o.is_user())).map(|r| r.id.clone()).collect()
+        })
         .unwrap_or_default();
+    let repo_configured = checks_file.exists() || !existing_ids.is_empty();
 
     // 1. Discover guidance, sentences, and toolchain.
     let files = detect::find_guidance(&root);
@@ -1806,15 +1824,17 @@ fn setup(opts: SetupOptions<'_>) -> Result<i32> {
     }
     let left = proposed.left_as_prose;
     let mut from_starter_packs = false;
-    if configured.is_none() && kept.is_empty() {
+    if !repo_configured && kept.is_empty() {
         kept = starter_pack_fallback(&tc);
         from_starter_packs = !kept.is_empty();
     }
 
     // 3. Quick bounded audit across existing + proposed rules.
+    // The repository's rules only: a personal rule is not installed here,
+    // and a proposal with its id takes its place.
     let mut audit_rules: Vec<Rule> = configured
         .as_ref()
-        .map(|l| l.plan.rules.clone())
+        .map(|l| l.plan.rules.iter().filter(|r| !l.origins.get(&r.id).is_some_and(|o| o.is_user())).cloned().collect())
         .unwrap_or_default();
     audit_rules.extend(kept.iter().map(|p| p.rule.clone()));
 
@@ -1930,7 +1950,7 @@ fn setup(opts: SetupOptions<'_>) -> Result<i32> {
                 outln!("Inserted {} inline into {rel} ({level_label}).", plural(*count, "rule", "rules"));
             }
             if !fallback_rules.is_empty() {
-                let comments = if configured.is_none() && !from_starter_packs {
+                let comments = if !repo_configured && !from_starter_packs {
                     prose_comments(&left)
                 } else {
                     Vec::new()
@@ -1942,7 +1962,7 @@ fn setup(opts: SetupOptions<'_>) -> Result<i32> {
                 }
             }
         } else {
-            let comments = if configured.is_none() && !from_starter_packs {
+            let comments = if !repo_configured && !from_starter_packs {
                 prose_comments(&left)
             } else {
                 Vec::new()
@@ -2042,8 +2062,13 @@ fn propose_prompt(root: &Path) -> Result<i32> {
     // Collect existing rule IDs and verbatim quotes from checks.yaml + inline blocks.
     let mut existing_ids: BTreeSet<String> = BTreeSet::new();
     let mut existing_quotes: BTreeSet<String> = BTreeSet::new();
+    // Personal rules (`RuleOrigin::User`) are not the repository's: a
+    // candidate may share their id or quote.
     if let Ok(Some(loaded)) = plan_io::load_plan(root) {
         for r in loaded.plan.rules {
+            if loaded.origins.get(&r.id).is_some_and(|o| o.is_user()) {
+                continue;
+            }
             existing_ids.insert(r.id);
             let q = r.from.quote.trim();
             if !q.is_empty() {
@@ -2341,8 +2366,9 @@ fn propose(opts: ProposeOptions<'_>) -> Result<i32> {
     }
 
     let (candidates, mut rejections) = parse_candidate_rules(&input_label, &raw_text);
+    // A personal rule with the same id is no duplicate: the repository rule wins.
     let mut existing_ids: BTreeSet<String> = plan_io::load_plan(&root)?
-        .map(|l| l.plan.rules.into_iter().map(|r| r.id).collect())
+        .map(|l| l.plan.rules.into_iter().filter(|r| !l.origins.get(&r.id).is_some_and(|o| o.is_user())).map(|r| r.id).collect())
         .unwrap_or_default();
 
     // Cache repo files read during verbatim quote checks and guidance search.
@@ -2754,8 +2780,13 @@ fn audit(commits: usize, no_sessions: bool, json: bool) -> Result<i32> {
 
     let mut rules: Vec<Rule> = Vec::new();
     let mut existing_levels: BTreeMap<String, Level> = BTreeMap::new();
+    // The audit judges the repository's coverage: personal rules
+    // (`RuleOrigin::User`) are neither configured here nor audited.
     if let Some(loaded) = existing {
         for r in loaded.plan.rules {
+            if loaded.origins.get(&r.id).is_some_and(|o| o.is_user()) {
+                continue;
+            }
             existing_levels.insert(r.id.clone(), r.level);
             rules.push(r);
         }
@@ -2999,9 +3030,12 @@ fn add_pack(
     };
 
     let mut existing_ids: BTreeSet<String> = existing_sidecar.iter().map(|r| r.id.clone()).collect();
+    // A personal rule (`RuleOrigin::User`) is not one the repository has.
     if let Ok(Some(loaded)) = plan_io::load_plan(&root) {
         for r in &loaded.plan.rules {
-            existing_ids.insert(r.id.clone());
+            if !loaded.origins.get(&r.id).is_some_and(|o| o.is_user()) {
+                existing_ids.insert(r.id.clone());
+            }
         }
     }
 
@@ -3475,6 +3509,7 @@ fn write_level(root: &Path, id: &str, level: Level, reason: Option<&str>) -> Res
 fn promote(id: &str, to: Option<&str>) -> Result<i32> {
     let root = find_root()?;
     let loaded = load(&root)?;
+    print_warnings(&loaded.warnings);
     let rule = loaded.plan.rule(id).ok_or_else(|| unknown_rule(&loaded.plan, id))?;
     let target = match to {
         Some(s) => parse_level(s)?,
@@ -3531,6 +3566,7 @@ fn promote(id: &str, to: Option<&str>) -> Result<i32> {
 fn promote_suggested(to: Option<&str>) -> Result<i32> {
     let root = find_root()?;
     let loaded = load(&root)?;
+    print_warnings(&loaded.warnings);
     let requested = match to {
         Some(s) => Some(parse_level(s)?),
         None => None,
@@ -3568,6 +3604,7 @@ fn promote_suggested(to: Option<&str>) -> Result<i32> {
 fn demote(id: &str, reason: &str, to: Option<&str>) -> Result<i32> {
     let root = find_root()?;
     let loaded = load(&root)?;
+    print_warnings(&loaded.warnings);
     let rule = loaded.plan.rule(id).ok_or_else(|| unknown_rule(&loaded.plan, id))?;
     let reason = reason.trim();
     if reason.is_empty() {
@@ -3788,7 +3825,7 @@ fn approve(opts: ApproveOptions<'_>) -> Result<i32> {
 
 fn print_warnings(warnings: &[checks::Diagnostic]) {
     for w in warnings {
-        outln!("note: {w}");
+        outln!("note: {}", ratchet_core::render::sanitize(&w.to_string()));
     }
 }
 
@@ -4102,6 +4139,8 @@ fn status(json: bool, show_all: bool, since: Option<&str>) -> Result<i32> {
                 "promote": promote_json,
                 "demote": demote_json,
             },
+            // The `note:` lines the text output prints (a replaced or broken personal rule).
+            "notes": loaded.warnings.iter().map(|w| w.to_string()).collect::<Vec<_>>(),
         });
         outln!("{}", serde_json::to_string_pretty(&doc)?);
         return Ok(0);
@@ -4451,15 +4490,17 @@ fn doctor(fix: bool, json: bool) -> Result<i32> {
 
     let plan = match loaded_plan {
         Ok(Some(loaded)) => {
-            let blocks = loaded.origins.values().filter(|o| !matches!(o, RuleOrigin::Sidecar)).count();
+            // The repository's own rule blocks; personal rules are not among them.
+            let blocks = loaded.origins.values().filter(|o| matches!(o, RuleOrigin::Block { .. })).count();
             let what = match (paths::checks_path(&root).exists(), blocks) {
                 (true, 0) => format!("{} parses", paths::CHECKS_FILE),
+                (false, 0) => format!("no {} and no rule block; personal rules parse", paths::CHECKS_FILE),
                 (true, n) => format!("{} and {} parse", paths::CHECKS_FILE, plural(n, "rule block", "rule blocks")),
                 (false, n) => format!("{} (no {})", plural(n, "rule block parses", "rule blocks parse"), paths::CHECKS_FILE),
             };
             record("ok", format!("{what} ({})", plural(loaded.plan.rules.len(), "check", "checks")));
             for w in &loaded.warnings {
-                note(format!("note: {w}"));
+                note(format!("note: {}", ratchet_core::render::sanitize(&w.to_string())));
             }
             Some(loaded.plan)
         }
@@ -4833,7 +4874,7 @@ fn check_inner(ci: bool, staged: bool, json: bool, base: Option<&str>, head: Opt
             plural(changes.files.len(), "file", "files"),
         );
         for w in &warnings {
-            outln!("  note: {w}");
+            outln!("  note: {}", ratchet_core::render::sanitize(&w.to_string()));
         }
     }
 
@@ -5343,7 +5384,7 @@ mod tests {
         let p = catalogue::propose(&real_sentences("Always use pnpm, never npm.\n"), &tc);
         let mut rule = p.proposals[0].rule.clone();
         rule.level = Level::Enforce;
-        let plan = Plan { version: 1, rules: vec![rule.clone()], source_hash: String::new() };
+        let plan = Plan { version: 1, rules: vec![rule.clone()], source_hash: String::new(), replaces_personal: false };
         let fix = |command: &str| action::evaluate_command(&plan, &lex(command)).first().and_then(|f| f.fix.clone());
         assert_eq!(fix("npm ci").as_deref(), Some("pnpm install --frozen-lockfile"));
         assert_eq!(fix("npm install zod").as_deref(), Some("pnpm install zod"));

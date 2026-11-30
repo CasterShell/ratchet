@@ -480,6 +480,39 @@ pub fn mark_config_shown(state_dir: &Path, session_id: &str) -> bool {
     append_session(state_dir, session_id, &SessionEntry::Warned { key: "config".to_owned() }).is_ok()
 }
 
+/// Session keys of the replaced-rule note. `/` is not valid in a rule id,
+/// so they cannot collide with the id of a warned rule.
+const REPLACED_LOGGED: &str = "personal-replaced/logged";
+const REPLACED_SHOWN: &str = "personal-replaced/shown";
+
+/// A repository rule replaced a personal rule with the same id (`detail`:
+/// `Loaded::replaced`, joined). Logs one event per session and returns
+/// whether the user line is still due in this session.
+pub fn note_replaced_rules(state_dir: &Path, session_id: &str, surface: &str, detail: &str) -> bool {
+    let warned = load_session(state_dir, session_id).map(|s| s.warned).unwrap_or_default();
+    if !warned.contains(REPLACED_LOGGED) {
+        let _ = append_event(
+            state_dir,
+            &Event {
+                ts: now_secs(),
+                kind: EventKind::Deferral,
+                session_id: session_id.to_owned(),
+                surface: surface.to_owned(),
+                rule_id: None,
+                detail: format!("personal-rule-replaced: {}", cut(detail, 300).replace(['\n', '\r'], " ")),
+            },
+        );
+        let _ = append_session(state_dir, session_id, &SessionEntry::Warned { key: REPLACED_LOGGED.to_owned() });
+    }
+    !warned.contains(REPLACED_SHOWN)
+}
+
+/// Records that the replaced-rule line was shown; false when that cannot
+/// be written (the caller then does not show it, so it cannot repeat forever).
+pub fn mark_replaced_shown(state_dir: &Path, session_id: &str) -> bool {
+    append_session(state_dir, session_id, &SessionEntry::Warned { key: REPLACED_SHOWN.to_owned() }).is_ok()
+}
+
 /// Called after an invocation that worked: a session that is not tripped
 /// ends the run of consecutive tripped sessions. Costs nothing unless a
 /// breaker tripped before (the caller passes the overrides it loaded).
