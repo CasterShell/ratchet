@@ -74,16 +74,16 @@ Rules support four enforcement levels (`shadow` < `warn` < `ask` < `enforce`):
 brew install itsthecsguy/tap/ratchet
 
 # cargo-binstall (prebuilt release binary, no compile):
-cargo binstall --git https://github.com/itsthecsguy/ratchet ratchet-cli
+cargo binstall ratchet-cli
+
+# crates.io (build from source, Rust 1.82+):
+cargo install ratchet-cli
 
 # Prebuilt release binary via installer (Linux x86_64/arm64, macOS arm64/x86_64, SHA-256 verified):
 curl -fsSL https://raw.githubusercontent.com/itsthecsguy/ratchet/main/scripts/install.sh | sh
 
 # Update anytime to the latest release (SHA-256 verified, atomic swap):
 ratchet update
-
-# Or build from source via Git (Rust 1.82+):
-cargo install --git https://github.com/itsthecsguy/ratchet --locked ratchet-cli
 ```
 
 ### 1. Typecheck your existing skills
