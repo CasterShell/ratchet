@@ -141,6 +141,8 @@ Handles compound commands (`&&`, `||`, `;`, `|`), env-var prefixes, `sh -c` / `b
 
 Where exit status is visible, it decides. When a test run is piped (`pnpm test 2>&1 | tail -15`) or masked (`|| true`, `; true`, `&`), Ratchet inspects the last 64 KiB of output for explicit pass summaries (`node:test`, `jest`, `vitest`, `mocha`, `pytest`, `cargo test`, `go test`) with zero failure markers. Scoped test runs (`-t`, `--test-name-pattern`, path filter) do not count unless `scoped: yes`.
 
+A flag in the required command is part of the family: `require: go test -race` is met by `go test -race ./...` and by `go test ./... -race`, and not by `go test ./...`. The flag may stand anywhere after the subcommand and before `--`; a value the family gives it must follow it (`--fail-on warning` or `--fail-on=warning`).
+
 ### Harness-specific notes
 
 - **Antigravity**: No argument filter on `run_command`; PreToolUse fails closed on non-JSON/non-zero output (Ratchet exits 0 silently on allow/error); PostToolUse reads `Command exited with code N.` from the step's `output.txt`.
@@ -160,5 +162,5 @@ Where exit status is visible, it decides. When a test run is piped (`pnpm test 2
 ## Limits and what is not built
 
 - Headings must be ATX (`## title`); 4-space indented fences are reported as `E001` (auto-fixable with `ratchet lint --fix`).
-- AST rules and command-backed linter checks (`check: { ast | command }`) are parsed and skipped (`check --ci` exits 3 if enforced).
+- AST rules (`check: { ast }`) are parsed and skipped (`check --ci` exits 3 if enforced); `check: { command }` runs at Stop and in `ratchet check`.
 - Not built: importers from external linter configs, `ratchet baseline`, pre-push hooks, native Windows support.
