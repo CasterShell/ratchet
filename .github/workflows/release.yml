@@ -110,6 +110,9 @@ jobs:
             git push origin main
           fi
 
+      - name: Install Rust toolchain (for crates.io publish)
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Publish workspace crates to crates.io (when CARGO_REGISTRY_TOKEN is configured)
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
