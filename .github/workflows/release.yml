@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      crates_tag:
+        description: "Publish an existing release tag (e.g. v0.1.4) to crates.io"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -14,6 +20,7 @@ env:
 jobs:
   build:
     name: Build (${{ matrix.target }})
+    if: github.event_name == 'push'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -79,6 +86,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: build
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -106,15 +114,25 @@ jobs:
             --title "Ratchet ${GITHUB_REF_NAME}" \
             --generate-notes
 
+  homebrew:
+    name: Update Homebrew Tap
+    needs: publish
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
       - name: Update Homebrew tap formula (when HOMEBREW_TAP_TOKEN is configured)
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: |
           if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
             echo "HOMEBREW_TAP_TOKEN not set; skipping automatic Homebrew tap update."
             exit 0
           fi
-          bash scripts/render-homebrew-formula.sh "${GITHUB_REF_NAME}" artifacts/SHA256SUMS.txt > /tmp/ratchet.rb
+          gh release download "${GITHUB_REF_NAME}" -p SHA256SUMS.txt -D /tmp
+          bash scripts/render-homebrew-formula.sh "${GITHUB_REF_NAME}" /tmp/SHA256SUMS.txt > /tmp/ratchet.rb
           git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/itsthecsguy/homebrew-tap.git" /tmp/homebrew-tap
           mkdir -p /tmp/homebrew-tap/Formula
           cp /tmp/ratchet.rb /tmp/homebrew-tap/Formula/ratchet.rb
@@ -126,6 +144,16 @@ jobs:
             git commit -m "ratchet ${GITHUB_REF_NAME}"
             git push origin main
           fi
+
+  crates:
+    name: Publish to crates.io
+    needs: publish
+    if: always() && (needs.publish.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.crates_tag != ''))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.crates_tag || github.ref_name }}
 
       - name: Install Rust toolchain (for crates.io publish)
         uses: dtolnay/rust-toolchain@stable
